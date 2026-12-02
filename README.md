@@ -289,24 +289,24 @@ redistributed runtime payloads.
 
 <!-- BEGIN GENERATED MODEL ZOO INDEX -->
 
-**91 catalog entries total; 91 active catalog entries.**
+**92 catalog entries total; 92 active catalog entries.**
 
-**77 active published/hosted entries** · **0 unpublished candidates** · **14 active link-only entries** · **0 active pending-rights entries**.
+**78 active published/hosted entries** · **0 unpublished candidates** · **14 active link-only entries** · **0 active pending-rights entries**.
 
-**Active catalog routing (published/hosted vs non-mirrored):** 52 hosted · 25 hosted-restricted · 14 link-only · 0 pending-rights.
+**Active catalog routing (published/hosted vs non-mirrored):** 52 hosted · 26 hosted-restricted · 14 link-only · 0 pending-rights.
 
-**Current published availability:** 52 hosted · 25 hosted-restricted · 14 link-only.
+**Current published availability:** 52 hosted · 26 hosted-restricted · 14 link-only.
 
 | Area | Catalog entries (all statuses) |
 |---|---:|
-| Camera Trap | 57 |
+| Camera Trap | 58 |
 | Acoustics | 13 |
 | Overhead | 10 |
 | Marine Imagery | 6 |
 | General | 5 |
-| **Total** | **91** |
+| **Total** | **92** |
 
-Catalog formats (including candidates): **83 ONNX**, **5 TFLite**, **2 cascade descriptor**, **1 recording-level ensemble**.
+Catalog formats (including candidates): **84 ONNX**, **5 TFLite**, **2 cascade descriptor**, **1 recording-level ensemble**.
 
 Area and format totals include unpublished candidates and metadata-only entries. Only active hosted/hosted-restricted rows indicate published runtime artifacts; link-only and pending-rights rows do not provide mirrored weights. Each model retains its recorded licence terms.
 
@@ -336,7 +336,7 @@ Area and format totals include unpublished candidates and metadata-only entries.
 | `MDV6-apa-rtdetr-c` | MDV6-apa-rtdetr-c | MegaDetector | onnx · v6 | Apache-2.0 | Active / published | Hosted | allowed |
 | `MDV6-apa-rtdetr-e` | MDV6-apa-rtdetr-e | MegaDetector | onnx · v6 | Apache-2.0 | Active / published | Hosted | allowed |
 
-#### Camera Trap — Classifiers (36)
+#### Camera Trap — Classifiers (37)
 
 | Model ID | Display name | Family | Format | Licence | Status | Hosting | Commercial use |
 |---|---|---|---|---|---|---|---|
@@ -376,6 +376,7 @@ Area and format totals include unpublished candidates and metadata-only entries.
 | `deepfaune-europe-v1-5` | deepfaune-europe-v1.5-CNRS | AddaxAI | onnx | CC-BY-SA-4.0 | Active / published | Hosted-restricted | allowed |
 | `deepfaune-europe-v1-4` | deepfaune-europe-v1.4-CNRS | AddaxAI | onnx | CC-BY-SA-4.0 | Active / published | Hosted-restricted | allowed |
 | `small-animal-topdown` | small-animal-topdown-v1-DMO | AddaxAI | onnx | Apache-2.0 | Active / published | Hosted | allowed |
+| `AI4G-Amazon-V3` | AI4G-Amazon-V3 | AI4G | onnx | DINOv3 License | Active / published | Hosted-restricted | unverified |
 
 #### Acoustics — Detectors (5)
 
