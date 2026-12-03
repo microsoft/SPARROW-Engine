@@ -1,31 +1,31 @@
 # Sparrow Engine — Model Zoo Catalogue
 
-**91 catalog entries total; 91 active catalog entries.**
+**92 catalog entries total; 92 active catalog entries.**
 
-**77 active published/hosted entries** · **0 unpublished candidates** · **14 active link-only entries** · **0 active pending-rights entries**.
+**78 active published/hosted entries** · **0 unpublished candidates** · **14 active link-only entries** · **0 active pending-rights entries**.
 
-**Active catalog routing (published/hosted vs non-mirrored):** 52 hosted · 25 hosted-restricted · 14 link-only · 0 pending-rights.
+**Active catalog routing (published/hosted vs non-mirrored):** 52 hosted · 26 hosted-restricted · 14 link-only · 0 pending-rights.
 
-> Auto-generated from [`sparrow-engine/scripts/catalog.toml`](../sparrow-engine/scripts/catalog.toml) — the single source of truth. **91 catalog entries**. Published-release reference: Zenodo record [`23992557`](https://zenodo.org/records/23992557) (v0.33.0, concept DOI [`10.5281/zenodo.20348978`](https://doi.org/10.5281/zenodo.20348978)).
+> Auto-generated from [`sparrow-engine/scripts/catalog.toml`](../sparrow-engine/scripts/catalog.toml) — the single source of truth. **92 catalog entries**. Published-release reference: Zenodo record [`24790698`](https://zenodo.org/records/24790698) (v0.34.0, concept DOI [`10.5281/zenodo.20348978`](https://doi.org/10.5281/zenodo.20348978)).
 
 This is a **multi-license catalogue**: each model has its own recorded weight terms. Published hosted packages include runtime artifacts; link-only and pending-rights packages contain compliance metadata and original-source links, not runnable weights.
 
 ## Catalogue summary
 
-**91 catalog entries** · 83 ONNX · 5 TFLite · 2 cascade · 1 ensemble · 56 commercial-use allowed · 23 non-commercial · 12 commercial-use unverified.
+**92 catalog entries** · 84 ONNX · 5 TFLite · 2 cascade · 1 ensemble · 56 commercial-use allowed · 23 non-commercial · 13 commercial-use unverified.
 
 Format and task totals cover all catalog entries, including unpublished candidates and metadata-only entries; they are not download counts.
 
-**Current published availability:** 52 hosted · 25 hosted-restricted · 14 link-only.
+**Current published availability:** 52 hosted · 26 hosted-restricted · 14 link-only.
 
 | Area | Detectors | Classifiers | Encoders | Cascades | Total |
 |---|---:|---:|---:|---:|---:|
-| Camera Trap | 21 | 36 | 0 | 0 | 57 |
+| Camera Trap | 21 | 37 | 0 | 0 | 58 |
 | Acoustics | 5 | 7 | 0 | 1 | 13 |
 | Overhead | 8 | 1 | 0 | 1 | 10 |
 | Marine Imagery | 6 | 0 | 0 | 0 | 6 |
 | General | 0 | 1 | 4 | 0 | 5 |
-| **Total** | **40** | **45** | **4** | **2** | **91** |
+| **Total** | **40** | **46** | **4** | **2** | **92** |
 
 ## Reading this catalogue
 
@@ -113,6 +113,7 @@ Models are grouped by **domain** (camera trap, acoustics, overhead, marine image
 | deepfaune-europe-v1.5-CNRS | `deepfaune-europe-v1-5` | AddaxAI | onnx | Classifier | Europe — Europe | DeepFaune consortium (CNRS and OFB)<br>owner: The DeepFaune initiative (CNRS) | Third-party | CC-BY-SA-4.0 | Active / published | Hosted-restricted | allowed |
 | deepfaune-europe-v1.4-CNRS | `deepfaune-europe-v1-4` | AddaxAI | onnx | Classifier | Europe — Europe | DeepFaune consortium (CNRS and OFB)<br>owner: The DeepFaune initiative (CNRS) | Third-party | CC-BY-SA-4.0 | Active / published | Hosted-restricted | allowed |
 | small-animal-topdown-v1-DMO | `small-animal-topdown` | AddaxAI | onnx | Classifier | North America — California, USA (trained on CDFW California Small Animals) | Dan Morris | Third-party | Apache-2.0 | Active / published | Hosted | allowed |
+| AI4G-Amazon-V3 (Amazon camera-trap classifier, DINOv3 ViT-L/16 linear probe) | `AI4G-Amazon-V3` | AI4G | onnx · 1 | Classifier | South America | Microsoft AI for Good Lab (AI4G) | First-party (AI4G) | DINOv3 License | Active / published | Hosted-restricted | unverified |
 
 ## Acoustics — Detector
 
@@ -288,3 +289,4 @@ Citations, original sources, and stable rights records from the catalog:
 - **`deepfaune-europe-v1-5`** — DeepFaune v1.5 classifier, Rigoudy et al. 2023, DOI 10.1007/s10344-023-01742-7; Hugging Face model repository: https://huggingface.co/Addax-Data-Science/EUR-DF-v1-5; official weights: https://pbil.univ-lyon1.fr/software/download/deepfaune/v1.5/ Rights holder: The DeepFaune initiative (CNRS); rights record: `addax-zoo-2026-11#EUR-DF-v1-5`. [Original source](<https://plmlab.math.cnrs.fr/deepfaune/software>) [Licence source](<https://creativecommons.org/licenses/by-sa/4.0/>)
 - **`deepfaune-europe-v1-4`** — DeepFaune v1.4 classifier, Rigoudy et al. 2023, DOI 10.1007/s10344-023-01742-7; Hugging Face model repository: https://huggingface.co/Addax-Data-Science/EUR-DF-v1-4; official weights: https://pbil.univ-lyon1.fr/software/download/deepfaune/v1.4/ Rights holder: The DeepFaune initiative (CNRS); rights record: `addax-zoo-2026-11#EUR-DF-v1-4`. [Original source](<https://plmlab.math.cnrs.fr/deepfaune/software>) [Licence source](<https://creativecommons.org/licenses/by-sa/4.0/>)
 - **`small-animal-topdown`** — Dan Morris. Small animal classifier (EVA-02, California Small Animals). https://github.com/agentmorris/small-animal-classifier. Redistributed by Addax Data Science: https://huggingface.co/Addax-Data-Science/SAC-DMO-v1. Training data: California Small Animals, California Department of Fish and Wildlife, via LILA BC (https://lila.science/datasets/california-small-animals/). Rights holder: Dan Morris; rights record: `addax-zoo-2026-11#SAC-DMO-v1`. [Original source](<https://github.com/agentmorris/small-animal-classifier>) [Licence source](<https://github.com/agentmorris/small-animal-classifier/blob/main/LICENSE>)
+- **`AI4G-Amazon-V3`** — Microsoft AI for Good Lab (AI4G), Amazon camera-trap classifier V3: linear head on frozen DINOv3 ViT-L/16 (Simeoni et al., DINOv3, Meta AI 2025, https://arxiv.org/abs/2508.10104; facebook/dinov3-vitl16-pretrain-lvd1689m). Built with DINOv3; distributed under the DINOv3 License. Rights holder: Microsoft AI for Good Lab (AI4G) (linear head); Meta Platforms, Inc. (DINOv3 backbone); rights record: `sparrow-review:hf-pr-4`. [Original source](<https://huggingface.co/facebook/dinov3-vitl16-pretrain-lvd1689m>) [Licence source](<https://github.com/facebookresearch/dinov3/blob/main/LICENSE.md>)
