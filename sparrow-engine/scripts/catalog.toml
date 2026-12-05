@@ -35,9 +35,9 @@
 schema_version = "1.2"
 
 [zenodo]
-record = "23992557"
+record = "24790698"
 concept_doi = "10.5281/zenodo.20348978"
-version = "0.33.0"
+version = "0.34.0"
 
 # ============================ Camera Trap — Detector ============================
 
@@ -2692,3 +2692,32 @@ restrictions = ["attribution"]
 framework_licenses = []
 reference = "Dan Morris. Small animal classifier (EVA-02, California Small Animals). https://github.com/agentmorris/small-animal-classifier. Redistributed by Addax Data Science: https://huggingface.co/Addax-Data-Science/SAC-DMO-v1. Training data: California Small Animals, California Department of Fish and Wildlife, via LILA BC (https://lila.science/datasets/california-small-animals/)."
 owner = "Dan Morris"
+
+[[model]]
+id = "AI4G-Amazon-V3"
+domain = "camera_trap"
+task = "classifier"
+format = "onnx"
+family = ["AI4G"]
+version = "1"
+status = "active"
+license = "DINOv3 License"
+zip = "camera_trap__classifier__AI4G-Amazon-V3.zip"
+geo_scope = "regional"
+geo_regions = ["south_america"]
+display_name = "AI4G-Amazon-V3 (Amazon camera-trap classifier, DINOv3 ViT-L/16 linear probe)"
+developer = "Microsoft AI for Good Lab (AI4G)"
+ai4g_relationship = "first_party"
+commercial_use = false
+commercial_use_status = "unverified"
+hosting_status = "hosted_restricted"
+rights_status = "conditional"
+rights_record = "sparrow-review:hf-pr-4"
+rights_holder = "Microsoft AI for Good Lab (AI4G) (linear head); Meta Platforms, Inc. (DINOv3 backbone)"
+license_source_url = "https://github.com/facebookresearch/dinov3/blob/main/LICENSE.md"
+original_source_url = "https://huggingface.co/facebook/dinov3-vitl16-pretrain-lvd1689m"
+conversion_permission = "conditional"
+restrictions = ["attribution", "custom_agreement", "prohibited_uses", "trade_controls", "flow_down"]
+framework_licenses = []
+reference = "Microsoft AI for Good Lab (AI4G), Amazon camera-trap classifier V3: linear head on frozen DINOv3 ViT-L/16 (Simeoni et al., DINOv3, Meta AI 2025, https://arxiv.org/abs/2508.10104; facebook/dinov3-vitl16-pretrain-lvd1689m). Built with DINOv3; distributed under the DINOv3 License."
+description = "Amazon basin camera-trap crop classifier (36 v2 genera + Panthera): frozen DINOv3 large CLS + linear head"
