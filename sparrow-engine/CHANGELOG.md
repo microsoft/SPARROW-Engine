@@ -6,6 +6,11 @@ are documented here.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## v0.1.34
+
+- Build the Apple Silicon wheel and CLI on macOS 15. The deployment target
+  remains macOS 11. This release includes the unpublished v0.1.33 package changes.
+
 ## v0.1.33
 
 - Python: `detect()` accepts RGB `uint8` NumPy images and batches directly.
