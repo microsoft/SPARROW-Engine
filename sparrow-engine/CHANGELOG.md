@@ -10,6 +10,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 - Build the Apple Silicon wheel and CLI on macOS 15. The deployment target
   remains macOS 11. This release includes the unpublished v0.1.33 package changes.
+- Package the server containers with the ONNX Runtime 1.25.1 libraries from
+  the CPU and GPU wheels instead of the unavailable GitHub archives.
 
 ## v0.1.33
 

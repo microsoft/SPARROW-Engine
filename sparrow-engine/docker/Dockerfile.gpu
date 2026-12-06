@@ -2,6 +2,10 @@
 # at runtime. Phase E loads nvjpeg via dlopen, so the builder no longer
 # needs a build-time libnvjpeg copy, symlink, or LIBRARY_PATH.
 
+FROM python:3.11-slim-bookworm AS ort-runtime
+ARG ORT_VERSION=1.25.1
+RUN pip install --no-cache-dir --only-binary=:all: --no-deps --target /ort "onnxruntime-gpu==${ORT_VERSION}"
+
 # Stage 1: Build
 #
 # Phase 3.8 Phase C Wave 4c (2026-05-06): the GPU image links the
@@ -40,12 +44,9 @@ COPY vendor/ vendor/
 # Session creation / CUDA EP option call hits an API field absent in 1.24.2 and silently spins
 # (Lane 3 finding F6 — every model load hangs forever, 0% CPU, no log). Bumping to 1.25.1 aligns the
 # Docker ORT to the Python wheel's `>=1.25.1,<1.26` pin and to the api-24 surface the Rust binding expects.
-# Canonical ORT version source: ./.ort-version. The ARG default below MUST agree with that file
+# Canonical ORT version source: ./.ort-version. The ARG default above MUST agree with that file
 # (CI check at release.yml § Compare ORT_VERSION enforces). Bump both together when updating ORT.
-ARG ORT_VERSION=1.25.1
-RUN mkdir -p /build/ort-lib && \
-    curl -sL https://github.com/microsoft/onnxruntime/releases/download/v${ORT_VERSION}/onnxruntime-linux-x64-gpu-${ORT_VERSION}.tgz | \
-    tar xz --strip-components=1 -C /build/ort-lib
+COPY --from=ort-runtime /ort/onnxruntime/capi/libonnxruntime*.so* /build/ort-lib/lib/
 
 ENV ORT_LIB_LOCATION=/build/ort-lib/lib
 ENV ORT_PREFER_DYNAMIC_LINK=1
