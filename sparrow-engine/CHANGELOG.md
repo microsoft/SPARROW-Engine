@@ -6,6 +6,14 @@ are documented here.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## v0.1.33
+
+- Python: `detect()` accepts RGB `uint8` NumPy images and batches directly.
+  Use `channel_order="bgr"` for OpenCV frames. Existing file and folder calls
+  retain their previous behavior.
+- Audio: reject windows larger than 2^24 samples before allocating buffers.
+- Update the built-in model catalogue to zoo 0.34.0.
+
 ## v0.1.32
 
 Security fixes from a Microsoft Security repository scan (#21).

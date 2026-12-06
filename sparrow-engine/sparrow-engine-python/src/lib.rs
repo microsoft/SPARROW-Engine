@@ -41,7 +41,7 @@ use crate::engine_dispatch as sparrow_engine;
 use std::io::Cursor;
 use std::path::{Path, PathBuf};
 
-use numpy::PyArray1;
+use numpy::{PyArray1, PyReadonlyArray3};
 use pyo3::exceptions::{PyRuntimeError, PyValueError};
 use pyo3::prelude::*;
 use pyo3::types::PyBytes;
@@ -57,7 +57,7 @@ type PyObject = Py<PyAny>;
 // file route through the shim.
 use crate::engine_dispatch::{
     AudioDetectOpts, AudioEventOpts, AudioInput, ClassifyOpts, DetectOpts, Device, Engine,
-    EngineConfig, ImageInput, ModelInfo as NativeModelInfo, ModelType,
+    EngineConfig, ImageInput, ModelInfo as NativeModelInfo, ModelType, PixelFormat,
 };
 
 // ---------------------------------------------------------------------------
@@ -1209,6 +1209,83 @@ fn embed_aligned_native(
     })
 }
 
+fn pixel_format_from_channel_order(channel_order: &str) -> PyResult<PixelFormat> {
+    match channel_order.to_ascii_lowercase().as_str() {
+        "rgb" => Ok(PixelFormat::Rgb),
+        "bgr" => Ok(PixelFormat::Bgr),
+        _ => Err(PyValueError::new_err(format!(
+            "channel_order must be 'rgb' or 'bgr', got {channel_order:?}"
+        ))),
+    }
+}
+
+/// Label used as `DetectResult.path` and progress filename for in-memory input.
+fn array_label(index: usize) -> String {
+    format!("<array:{index}>")
+}
+
+/// Validate an `H x W x 3` buffer shape and return `(width, height, stride)` as `u32`.
+///
+/// The total byte count must also fit in `u32`: the raw-pixel decoder indexes
+/// rows with `u32` arithmetic.
+fn raw_image_dims(
+    index: usize,
+    height: usize,
+    width: usize,
+    channels: usize,
+) -> PyResult<(u32, u32, u32)> {
+    if channels != 3 {
+        return Err(PyValueError::new_err(format!(
+            "image array {index}: expected shape H x W x 3 (3 color channels), \
+             got ({height}, {width}, {channels})"
+        )));
+    }
+    if height == 0 || width == 0 {
+        return Err(PyValueError::new_err(format!(
+            "image array {index}: shape H x W x 3 needs non-zero height and width, \
+             got ({height}, {width}, {channels})"
+        )));
+    }
+    let too_large = || {
+        PyValueError::new_err(format!(
+            "image array {index}: shape ({height}, {width}, {channels}) exceeds {} bytes",
+            u32::MAX
+        ))
+    };
+    let stride = width.checked_mul(3).ok_or_else(too_large)?;
+    let total = stride.checked_mul(height).ok_or_else(too_large)?;
+    if u32::try_from(total).is_err() {
+        return Err(too_large());
+    }
+    // `total` fits in u32, so every factor does too.
+    Ok((width as u32, height as u32, stride as u32))
+}
+
+/// Copy a uint8 `H x W x 3` array of any strides into a packed row-major raw input.
+///
+/// The copy is lossless and in memory; it is needed because inference runs
+/// with the GIL released while the NumPy buffer stays owned by Python.
+fn array_to_raw_input(
+    array: &PyReadonlyArray3<'_, u8>,
+    index: usize,
+    format: PixelFormat,
+) -> PyResult<ImageInput> {
+    let view = array.as_array();
+    let (height, width, channels) = view.dim();
+    let (width, height, stride) = raw_image_dims(index, height, width, channels)?;
+    let data: Vec<u8> = match view.as_slice() {
+        Some(contiguous) => contiguous.to_vec(),
+        None => view.iter().copied().collect(),
+    };
+    Ok(ImageInput::Raw {
+        data,
+        width,
+        height,
+        stride,
+        format,
+    })
+}
+
 // ---------------------------------------------------------------------------
 // PyEngine — wraps sparrow_engine::Engine
 // ---------------------------------------------------------------------------
@@ -1322,6 +1399,58 @@ impl PyEngine {
             }
             Ok(results)
         })
+    }
+
+    /// Run object detection on in-memory uint8 `H x W x 3` NumPy arrays.
+    ///
+    /// Returns exactly one result per array, in input order. An array that
+    /// fails inference raises, so results never shift out of alignment.
+    /// `channel_order` is `"rgb"` (default) or `"bgr"`.
+    #[pyo3(signature = (arrays, model, threshold=None, max_detections=None, channel_order="rgb", progress_callback=None))]
+    #[allow(clippy::too_many_arguments)]
+    fn detect_arrays<'py>(
+        &self,
+        py: Python<'py>,
+        arrays: Vec<PyReadonlyArray3<'py, u8>>,
+        model: &str,
+        threshold: Option<f32>,
+        max_detections: Option<u32>,
+        channel_order: &str,
+        progress_callback: Option<PyObject>,
+    ) -> PyResult<Vec<DetectResult>> {
+        let format = pixel_format_from_channel_order(channel_order)?;
+        let total = arrays.len();
+        if total == 0 {
+            return Ok(Vec::new());
+        }
+        let engine = &self.engine;
+        let model_id = model.to_owned();
+        let opts = DetectOpts {
+            confidence_threshold: threshold,
+            max_detections,
+        };
+
+        let handle = py.detach(|| engine.get_or_load_model(&model_id).map_err(to_pyerr))?;
+        let model_type = handle.model_type();
+        let mut results = Vec::with_capacity(total);
+        // One packed copy at a time bounds peak memory for long frame lists.
+        for (index, array) in arrays.iter().enumerate() {
+            let input = array_to_raw_input(array, index, format)?;
+            let label = array_label(index);
+            let r = py
+                .detach(|| sparrow_engine::detect::detect(&handle, &input, &opts))
+                .map_err(|e| SparrowEngineError::new_err(format!("image array {index}: {e}")))?;
+            results.push(DetectResult {
+                path: label.clone(),
+                model_type,
+                model_id: model_id.clone(),
+                image_size: (r.image_width, r.image_height),
+                processing_time_ms: r.processing_time_ms,
+                detections: r.detections.iter().map(convert_detection).collect(),
+            });
+            invoke_progress(progress_callback.as_ref(), index, total, &label)?;
+        }
+        Ok(results)
     }
 
     /// Run image classification on a list of image paths.

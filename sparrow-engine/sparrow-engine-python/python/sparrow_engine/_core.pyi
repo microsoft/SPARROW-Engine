@@ -2,6 +2,7 @@
 from typing import Callable, Literal, Optional, TypedDict
 
 import numpy as np
+import numpy.typing as npt
 
 # Per-file progress callback: (index_0_based, total, filename) -> None.
 # Invoked after each file's inference attempt resolves. See `detect` etc.
@@ -196,6 +197,15 @@ class PyEngine:
         model: str,
         threshold: Optional[float] = None,
         max_detections: Optional[int] = None,
+        progress_callback: Optional[_ProgressCallback] = None,
+    ) -> list[DetectResult]: ...
+    def detect_arrays(
+        self,
+        arrays: list[npt.NDArray[np.uint8]],
+        model: str,
+        threshold: Optional[float] = None,
+        max_detections: Optional[int] = None,
+        channel_order: Literal["rgb", "bgr"] = "rgb",
         progress_callback: Optional[_ProgressCallback] = None,
     ) -> list[DetectResult]: ...
     def classify(
