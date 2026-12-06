@@ -38,6 +38,12 @@ for det in results[0].detections:
     # bbox coordinates are normalized to [0, 1].
     print(det.label, det.confidence, det.bbox.x_min, det.bbox.y_min)
 
+# Decoded images in memory: a uint8 H x W x 3 NumPy array, or a list of them.
+# No temp files or re-encoding; results come back one per array, in order.
+# Arrays are read as RGB; pass channel_order="bgr" for OpenCV frames.
+frame_results = sparrow_engine.detect(frame, model="MDV6-yolov10-c",
+                                      channel_order="bgr")
+
 # Classification — result.top1 is the highest-confidence class (or None).
 clf = sparrow_engine.classify("crop.jpg", model="Deepfaune-Europe")
 print(clf[0].top1)

@@ -483,19 +483,93 @@ def init(device: str = "auto", model_dir: Optional[str] = None) -> None:
         _engine = PyEngine(device=device, model_dir=model_dir)
 
 
+_CHANNEL_ORDERS = ("rgb", "bgr")
+
+
+def _is_image_array_input(input: object) -> bool:  # noqa: A002
+    """True for an ndarray or a non-empty list/tuple made only of ndarrays.
+
+    A list mixing arrays and paths is rejected rather than guessed at. A 1-D
+    array of path strings or ``os.PathLike`` objects is a path list, not an
+    image (see :func:`_path_vector_to_list`).
+    """
+    if isinstance(input, np.ndarray):
+        return True
+    if isinstance(input, (list, tuple)) and input:
+        kinds = {isinstance(item, np.ndarray) for item in input}
+        if kinds == {True}:
+            return True
+        if len(kinds) > 1:
+            raise TypeError(
+                "detect() input must be all image paths or all NumPy arrays, not a mix"
+            )
+    return False
+
+
+def _path_vector_to_list(arr: np.ndarray) -> Optional[list]:
+    """Return a 1-D array of paths as a list, or ``None`` if it is not one.
+
+    Unicode (``<U``) arrays and ``object`` arrays whose items are all ``str``
+    or ``os.PathLike`` qualify. Numeric arrays never do, so they still reach
+    image validation and its dtype/shape errors.
+    """
+    if arr.ndim != 1:
+        return None
+    if arr.dtype.kind == "U":
+        return arr.tolist()
+    if arr.dtype.kind == "O":
+        items = arr.tolist()
+        if all(isinstance(item, (str, os.PathLike)) for item in items):
+            return items
+    return None
+
+
+def _validate_image_array(arr: np.ndarray, index: int) -> np.ndarray:
+    """Check one in-memory image: ``uint8`` with shape ``H x W x 3``."""
+    if arr.dtype != np.uint8:
+        raise TypeError(
+            f"image array {index}: expected dtype uint8, got {arr.dtype}; "
+            "convert with arr.astype(np.uint8) after scaling to 0-255"
+        )
+    if arr.ndim != 3 or arr.shape[2] != 3:
+        raise ValueError(
+            f"image array {index}: expected shape H x W x 3 (3 color channels), "
+            f"got {arr.shape}"
+        )
+    if arr.shape[0] == 0 or arr.shape[1] == 0:
+        raise ValueError(
+            f"image array {index}: shape H x W x 3 needs non-zero height and width, "
+            f"got {arr.shape}"
+        )
+    return arr
+
+
 def detect(
-    input: Union[str, Path, list[Union[str, Path]]],  # noqa: A002
+    input: Union[  # noqa: A002
+        str, Path, list[Union[str, Path]], np.ndarray, list[np.ndarray]
+    ],
     model: Optional[str] = None,
     threshold: Optional[float] = None,
     max_detections: Optional[int] = None,
     recursive: bool = False,
     progress_callback: Optional[ProgressCallback] = None,
+    channel_order: Optional[str] = None,
 ) -> list[DetectResult]:
     """Run object detection on one or more images.
 
     ``input`` can be a file path, directory, or list of paths.
     When ``recursive`` is True, directories are traversed recursively.
     Always returns ``list[DetectResult]``, even for a single image.
+
+    ``input`` can also be an already-decoded image: a ``uint8`` NumPy array of
+    shape ``H x W x 3``, or a list of such arrays. Arrays are passed to the
+    engine as raw pixels in memory (no temporary files, no re-encoding), and
+    any strides are accepted (for example ``frame[:, :, ::-1]``). The result
+    list has exactly one entry per array, in input order; ``path`` is
+    ``"<array:N>"`` and ``image_size`` is ``(width, height)``. An array that
+    fails inference raises :class:`SparrowEngineError` instead of being
+    skipped. Pixels are read as RGB by default; pass ``channel_order="bgr"``
+    for OpenCV frames. ``channel_order`` applies only to array input.
 
     ``model`` is optional. When omitted (or ``None``) the engine's catalog
     default detector is used, falling back to ``"MDV6-yolov10-e"``
@@ -511,6 +585,46 @@ def detect(
     its inference attempt resolves, with ``(index, total, filename)``.
     ``index`` is 0-based. Raising from the callback aborts the batch.
     """
+    if isinstance(input, np.ndarray):
+        paths = _path_vector_to_list(input)
+        if paths is not None:
+            input = paths
+    if _is_image_array_input(input):
+        arrays = [input] if isinstance(input, np.ndarray) else list(input)
+        for index, arr in enumerate(arrays):
+            _validate_image_array(arr, index)
+        order = "rgb" if channel_order is None else channel_order
+        if not isinstance(order, str) or order.lower() not in _CHANNEL_ORDERS:
+            raise ValueError(
+                f"channel_order must be 'rgb' or 'bgr', got {channel_order!r}"
+            )
+        model_id = _resolve_default_model(
+            model, _DETECTION_MODEL_TYPES, _DEFAULT_DETECT_MODEL
+        )
+        return _get_engine().detect_arrays(
+            arrays,
+            model_id,
+            threshold,
+            max_detections,
+            order.lower(),
+            progress_callback,
+        )
+    if channel_order is not None:
+        # An empty batch carries no evidence of being path input, so a valid
+        # channel_order is accepted for it and yields the same [] as without.
+        if isinstance(input, (list, tuple)) and not input:
+            if (
+                not isinstance(channel_order, str)
+                or channel_order.lower() not in _CHANNEL_ORDERS
+            ):
+                raise ValueError(
+                    f"channel_order must be 'rgb' or 'bgr', got {channel_order!r}"
+                )
+        else:
+            raise ValueError(
+                "channel_order applies only to NumPy array input; "
+                "image files are always decoded as RGB"
+            )
     paths = _resolve_inputs(input, _IMAGE_EXTS, recursive=recursive)
     model_id = _resolve_default_model(
         model, _DETECTION_MODEL_TYPES, _DEFAULT_DETECT_MODEL
