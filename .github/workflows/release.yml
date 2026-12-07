@@ -457,7 +457,7 @@ jobs:
 
   build-cpu-macos-arm64:
     name: Build CPU wheel (macOS arm64)
-    runs-on: macos-14
+    runs-on: macos-15
     needs: [check-installer-ps1-bom, check-version-consistency]
     env:
       MACOSX_DEPLOYMENT_TARGET: '11.0'
@@ -1188,7 +1188,7 @@ jobs:
 
   build-cli-macos-arm64:
     name: Build CLI tarball (sparrow-engine-cpu, macOS arm64)
-    runs-on: macos-14
+    runs-on: macos-15
     needs: [check-installer-ps1-bom, check-version-consistency]
     env:
       MACOSX_DEPLOYMENT_TARGET: '11.0'
