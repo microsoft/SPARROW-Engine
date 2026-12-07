@@ -32,6 +32,11 @@ fn normalize_pixel(r: u8, g: u8, b: u8, norm: Normalization) -> (f32, f32, f32) 
             (b as f32 / 255.0 - IMAGENET_MEAN[2]) / IMAGENET_STD[2],
         ),
         Normalization::None => (r as f32, g as f32, b as f32),
+        Normalization::MeanStd { mean, std } => (
+            (r as f32 / 255.0 - mean[0]) / std[0],
+            (g as f32 / 255.0 - mean[1]) / std[1],
+            (b as f32 / 255.0 - mean[2]) / std[2],
+        ),
     }
 }
 

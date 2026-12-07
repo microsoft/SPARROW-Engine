@@ -778,6 +778,7 @@ impl ClassifierModel {
             Normalization::Unit => NormalizeStats::UNIT,
             Normalization::Imagenet => NormalizeStats::IMAGENET,
             Normalization::None => NormalizeStats::RAW,
+            Normalization::MeanStd { mean, std } => NormalizeStats { mean, std },
         };
 
         // 3. GPU preprocess dispatched on manifest method.
@@ -1061,6 +1062,7 @@ impl ClassifierModel {
             Normalization::Unit => NormalizeStats::UNIT,
             Normalization::Imagenet => NormalizeStats::IMAGENET,
             Normalization::None => NormalizeStats::RAW,
+            Normalization::MeanStd { mean, std } => NormalizeStats { mean, std },
         };
 
         let mut prepared = Vec::with_capacity(images.len());
@@ -1340,6 +1342,7 @@ mod tests {
             id: "test".into(),
             interpolation: None,
             resize_crop: None,
+            banner_crop: None,
             crop: None,
             format: "onnx".into(),
             model_file: "test.onnx".into(),

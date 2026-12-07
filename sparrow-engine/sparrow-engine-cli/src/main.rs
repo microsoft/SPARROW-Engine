@@ -98,6 +98,8 @@ struct Cli {
 enum Commands {
     /// Run object detection on images
     Detect(DetectArgs),
+    /// Run object detection on video files and export MegaDetector video JSON
+    DetectVideo(DetectVideoArgs),
     /// Run classification on images
     Classify(ClassifyArgs),
     /// Compute image embeddings with an image encoder
@@ -126,8 +128,18 @@ enum Commands {
 #[derive(clap::Args)]
 struct DetectArgs {
     /// Input files or directories
-    #[arg(required = true)]
+    #[arg(required_unless_present = "root")]
     input: Vec<PathBuf>,
+    /// Folder of images to sort (use with --sort-output instead of positional inputs)
+    #[arg(long, requires = "sort_output", conflicts_with = "input")]
+    root: Option<PathBuf>,
+    /// Copy each image under --root to SORT_OUTPUT/detected/<relative path> when it
+    /// has at least one detection above the threshold, else to
+    /// SORT_OUTPUT/empty/<relative path>. Originals are never moved or changed,
+    /// existing files are never overwritten, and SORT_OUTPUT itself is skipped
+    /// when it lies inside --root.
+    #[arg(long, requires = "root")]
+    sort_output: Option<PathBuf>,
     /// Model ID to use
     #[arg(long)]
     model: Option<String>,
@@ -174,6 +186,36 @@ enum ExportFormat {
     Megadet,
     Coco,
     Csv,
+}
+
+#[derive(clap::Args)]
+struct DetectVideoArgs {
+    /// Video files (decoded with the `ffmpeg` and `ffprobe` programs on PATH)
+    #[arg(required = true)]
+    input: Vec<PathBuf>,
+    /// Model ID to use
+    #[arg(long)]
+    model: Option<String>,
+    /// Confidence threshold
+    #[arg(long)]
+    threshold: Option<f32>,
+    /// Maximum detections per frame
+    #[arg(long)]
+    max_detections: Option<u32>,
+    /// Run detection on every N-th frame (frame 0, N, 2N, ...); default every frame
+    #[arg(long, default_value_t = 1, value_parser = clap::value_parser!(u64).range(1..))]
+    every_n: u64,
+    /// Export format (MegaDetector video JSON, readable by Timelapse)
+    #[arg(long, default_value = "megadet")]
+    export_format: VideoExportFormat,
+    /// Output path for export (defaults to stdout)
+    #[arg(long)]
+    export_output: Option<PathBuf>,
+}
+
+#[derive(Clone, clap::ValueEnum)]
+enum VideoExportFormat {
+    Megadet,
 }
 
 #[derive(clap::Args)]
@@ -712,6 +754,10 @@ fn run(cli: Cli) -> Result<(), Box<dyn std::error::Error>> {
 
     match cli.command {
         Some(Commands::Detect(args)) => cmd_detect(&cli.device, &cli.model_dir, cli.quiet, args),
+        Some(Commands::DetectVideo(args)) => {
+            let engine = create_engine(&cli.device, &cli.model_dir)?;
+            cmd_detect_video_with_engine(&engine, cli.quiet, &args)
+        }
         Some(Commands::Classify(args)) => {
             cmd_classify(&cli.device, &cli.model_dir, cli.quiet, args)
         }
@@ -746,6 +792,7 @@ fn dispatch_command_with_engine(
 ) -> Result<(), Box<dyn std::error::Error>> {
     match command {
         Some(Commands::Detect(args)) => cmd_detect_with_engine(engine, quiet, args),
+        Some(Commands::DetectVideo(args)) => cmd_detect_video_with_engine(engine, quiet, &args),
         Some(Commands::Classify(args)) => cmd_classify_with_engine(engine, quiet, args),
         Some(Commands::Embed(args)) => cmd_embed_with_engine(engine, quiet, args),
         Some(Commands::DetectAudio(args)) => cmd_detect_audio_with_engine(engine, quiet, args),
@@ -1664,7 +1711,14 @@ fn cmd_detect_with_engine(
 ) -> Result<(), Box<dyn std::error::Error>> {
     validate_viz_args(args.visualize, &args.output_dir)?;
 
-    let files = resolve_inputs(&args.input, args.recursive);
+    let sort_plan = match (&args.root, &args.sort_output) {
+        (Some(root), Some(dest)) => Some(SortPlan::prepare(root, dest, args.recursive)?),
+        _ => None,
+    };
+    let files = match &sort_plan {
+        Some(plan) => plan.files.clone(),
+        None => resolve_inputs(&args.input, args.recursive),
+    };
     if files.is_empty() {
         return Err("No image files found.".into());
     }
@@ -1684,7 +1738,8 @@ fn cmd_detect_with_engine(
     let mut out = stdout.lock();
     let mut errors = 0usize;
     let mut failures = Vec::new();
-    let needs_collect = args.summary || args.export_format.is_some() || args.visualize;
+    let needs_collect =
+        args.summary || args.export_format.is_some() || args.visualize || sort_plan.is_some();
     let mut collected: Vec<(PathBuf, DetectResult)> = Vec::new();
 
     if args.print && matches!(args.format, OutputFormat::Csv) {
@@ -1720,6 +1775,17 @@ fn cmd_detect_with_engine(
 
     if errors == total {
         return Err(all_files_failed_message(&failures).into());
+    }
+
+    if let Some(plan) = &sort_plan {
+        let (detected, empty) = plan.copy_sorted(&collected)?;
+        if !quiet {
+            eprintln!(
+                "Sorted {} image(s) into {}: {detected} detected, {empty} empty",
+                detected + empty,
+                plan.dest_display.display()
+            );
+        }
     }
 
     // Export if requested.
@@ -1778,6 +1844,500 @@ fn cmd_detect_with_engine(
         }
     }
 
+    Ok(())
+}
+
+// ---------------------------------------------------------------------------
+// detect --root ... --sort-output: copy images into detected/ and empty/
+// ---------------------------------------------------------------------------
+
+const SORT_IMAGE_EXTS: &[&str] = &["jpg", "jpeg", "png", "bmp", "tiff", "tif"];
+
+struct SortPlan {
+    /// Files to process, as `root.join(rel)`.
+    files: Vec<PathBuf>,
+    /// Relative path of each file (same order as `files`); only Normal components.
+    rels: Vec<PathBuf>,
+    /// Destination as the user wrote it (used in messages).
+    dest_display: PathBuf,
+    /// Canonical destination (used for containment checks).
+    dest_canonical: PathBuf,
+}
+
+impl SortPlan {
+    fn prepare(
+        root: &Path,
+        dest: &Path,
+        recursive: bool,
+    ) -> Result<Self, Box<dyn std::error::Error>> {
+        let root_canonical = std::fs::canonicalize(root)
+            .map_err(|e| format!("cannot open --root {}: {e}", root.display()))?;
+        if !root_canonical.is_dir() {
+            return Err(format!("--root {} is not a directory", root.display()).into());
+        }
+        std::fs::create_dir_all(dest)
+            .map_err(|e| format!("cannot create --sort-output {}: {e}", dest.display()))?;
+        let dest_canonical = std::fs::canonicalize(dest)?;
+        if root_canonical.starts_with(&dest_canonical) {
+            return Err(format!(
+                "--sort-output {} must not be --root or contain it",
+                dest.display()
+            )
+            .into());
+        }
+
+        let mut rels = Vec::new();
+        let mut visited = std::collections::HashSet::new();
+        collect_sort_files(
+            root,
+            Path::new(""),
+            &dest_canonical,
+            recursive,
+            &mut rels,
+            &mut visited,
+        );
+        rels.sort();
+        let files = rels.iter().map(|rel| root.join(rel)).collect();
+        Ok(Self {
+            files,
+            rels,
+            dest_display: dest.to_path_buf(),
+            dest_canonical,
+        })
+    }
+
+    /// Copy every successfully detected image into its bucket. All targets and
+    /// their existing ancestors are checked before the first copy, so a
+    /// collision or a file/symlink in a parent path leaves DEST untouched.
+    fn copy_sorted(
+        &self,
+        collected: &[(PathBuf, DetectResult)],
+    ) -> Result<(usize, usize), Box<dyn std::error::Error>> {
+        let rel_of: std::collections::HashMap<&Path, &Path> = self
+            .files
+            .iter()
+            .zip(&self.rels)
+            .map(|(f, r)| (f.as_path(), r.as_path()))
+            .collect();
+        let mut jobs = Vec::with_capacity(collected.len());
+        for (file, result) in collected {
+            let rel = rel_of
+                .get(file.as_path())
+                .ok_or_else(|| format!("internal error: unplanned file {}", file.display()))?;
+            let bucket = if result.detections.is_empty() {
+                "empty"
+            } else {
+                "detected"
+            };
+            let target = self.dest_display.join(bucket).join(rel);
+            if std::fs::symlink_metadata(&target).is_ok() {
+                return Err(format!(
+                    "destination already exists: {} (refusing to overwrite)",
+                    target.display()
+                )
+                .into());
+            }
+            check_sort_ancestors(&self.dest_display.join(bucket), &target)?;
+            jobs.push((file, bucket, target));
+        }
+
+        let (mut detected, mut empty) = (0usize, 0usize);
+        for (file, bucket, target) in jobs {
+            let parent = target
+                .parent()
+                .ok_or_else(|| format!("invalid destination {}", target.display()))?;
+            // Re-check right before creating directories so nothing is created
+            // through a path that changed after the preflight.
+            check_sort_ancestors(&self.dest_display.join(bucket), &target)?;
+            std::fs::create_dir_all(parent)
+                .map_err(|e| format!("cannot create directory {}: {e}", parent.display()))?;
+            let bucket_root = self.dest_canonical.join(bucket);
+            if !std::fs::canonicalize(parent)?.starts_with(&bucket_root) {
+                return Err(format!(
+                    "refusing to write {}: it resolves outside {}",
+                    target.display(),
+                    bucket_root.display()
+                )
+                .into());
+            }
+            let mut src = std::fs::File::open(file)
+                .map_err(|e| format!("cannot open {}: {e}", file.display()))?;
+            let mut dst = std::fs::OpenOptions::new()
+                .write(true)
+                .create_new(true)
+                .open(&target)
+                .map_err(|e| format!("cannot create {}: {e}", target.display()))?;
+            if let Err(e) = io::copy(&mut src, &mut dst).and_then(|_| dst.sync_all()) {
+                drop(dst);
+                let cleanup = match std::fs::remove_file(&target) {
+                    Ok(()) => String::new(),
+                    Err(re) => format!("; partial file could not be removed: {re}"),
+                };
+                return Err(format!(
+                    "cannot copy {} to {}: {e}{cleanup}",
+                    file.display(),
+                    target.display()
+                )
+                .into());
+            }
+            if bucket == "detected" {
+                detected += 1;
+            } else {
+                empty += 1;
+            }
+        }
+        Ok((detected, empty))
+    }
+}
+
+/// Check every existing path component from `bucket_dir` down to the parent of
+/// `target`: each must be a real directory, never a symlink or a file. Missing
+/// components are fine (they will be created inside the bucket).
+fn check_sort_ancestors(bucket_dir: &Path, target: &Path) -> Result<(), String> {
+    let parent = target
+        .parent()
+        .ok_or_else(|| format!("invalid destination {}", target.display()))?;
+    let rel = parent
+        .strip_prefix(bucket_dir)
+        .map_err(|_| format!("invalid destination {}", target.display()))?;
+    let mut path = bucket_dir.to_path_buf();
+    let mut components = rel.components();
+    loop {
+        match std::fs::symlink_metadata(&path) {
+            Ok(md) if md.file_type().is_symlink() => {
+                return Err(format!(
+                    "destination path {} is a symlink (refusing to write through it)",
+                    path.display()
+                ));
+            }
+            Ok(md) if !md.is_dir() => {
+                return Err(format!(
+                    "destination path {} exists and is not a directory",
+                    path.display()
+                ));
+            }
+            Ok(_) => {}
+            Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(()),
+            Err(e) => return Err(format!("cannot inspect {}: {e}", path.display())),
+        }
+        match components.next() {
+            Some(c) => path.push(c),
+            None => return Ok(()),
+        }
+    }
+}
+
+/// Walk `root/rel` collecting image paths relative to `root`. Follows symlinks
+/// like `collect_files_from_dir`, never enters the sort destination, and only
+/// descends with `recursive`.
+fn collect_sort_files(
+    root: &Path,
+    rel: &Path,
+    dest_canonical: &Path,
+    recursive: bool,
+    out: &mut Vec<PathBuf>,
+    visited: &mut std::collections::HashSet<PathBuf>,
+) {
+    let dir = root.join(rel);
+    let canonical = match std::fs::canonicalize(&dir) {
+        Ok(c) => c,
+        Err(e) => {
+            eprintln!("warning: cannot resolve directory {}: {e}", dir.display());
+            return;
+        }
+    };
+    if canonical.starts_with(dest_canonical) || !visited.insert(canonical) {
+        return;
+    }
+    let entries = match std::fs::read_dir(&dir) {
+        Ok(e) => e,
+        Err(e) => {
+            eprintln!("warning: cannot read directory {}: {e}", dir.display());
+            return;
+        }
+    };
+    for entry in entries {
+        let entry = match entry {
+            Ok(e) => e,
+            Err(e) => {
+                eprintln!(
+                    "warning: skipping unreadable entry in {}: {e}",
+                    dir.display()
+                );
+                continue;
+            }
+        };
+        let child_rel = rel.join(entry.file_name());
+        let path = root.join(&child_rel);
+        let md = match std::fs::metadata(&path) {
+            Ok(m) => m,
+            Err(e) => {
+                eprintln!(
+                    "warning: skipping entry with unreadable metadata {}: {e}",
+                    path.display()
+                );
+                continue;
+            }
+        };
+        if md.is_dir() {
+            if recursive {
+                collect_sort_files(root, &child_rel, dest_canonical, recursive, out, visited);
+            }
+        } else if md.is_file() {
+            let is_image = path
+                .extension()
+                .and_then(|e| e.to_str())
+                .is_some_and(|ext| SORT_IMAGE_EXTS.iter().any(|x| x.eq_ignore_ascii_case(ext)));
+            let inside_dest = std::fs::canonicalize(&path)
+                .map(|c| c.starts_with(dest_canonical))
+                .unwrap_or(true);
+            if is_image && !inside_dest {
+                out.push(child_rel);
+            }
+        }
+    }
+}
+
+// ---------------------------------------------------------------------------
+// detect-video: ffmpeg/ffprobe frame streaming + MegaDetector video export
+// ---------------------------------------------------------------------------
+
+/// `file:` URL for ffmpeg/ffprobe so the path is never parsed as an option or
+/// another protocol. Arguments go straight to `execve`; no shell is involved.
+fn ffmpeg_file_arg(path: &Path) -> Result<std::ffi::OsString, Box<dyn std::error::Error>> {
+    let md = std::fs::metadata(path).map_err(|e| format!("cannot open {}: {e}", path.display()))?;
+    if !md.is_file() {
+        return Err(format!("{} is not a regular file", path.display()).into());
+    }
+    let mut arg = std::ffi::OsString::from("file:");
+    arg.push(std::fs::canonicalize(path)?.as_os_str());
+    Ok(arg)
+}
+
+fn parse_frame_rate(text: &str) -> Option<f64> {
+    let text = text.trim();
+    let value = match text.split_once('/') {
+        Some((num, den)) => {
+            let den: f64 = den.trim().parse().ok()?;
+            if den == 0.0 {
+                return None;
+            }
+            num.trim().parse::<f64>().ok()? / den
+        }
+        None => text.parse().ok()?,
+    };
+    (value.is_finite() && value > 0.0).then_some(value)
+}
+
+fn probe_frame_rate(path: &Path) -> Result<f64, Box<dyn std::error::Error>> {
+    let output = std::process::Command::new("ffprobe")
+        .args([
+            "-v",
+            "error",
+            "-select_streams",
+            "v:0",
+            "-show_entries",
+            "stream=avg_frame_rate,r_frame_rate",
+            "-of",
+            "default=noprint_wrappers=1",
+        ])
+        .arg(ffmpeg_file_arg(path)?)
+        .stdin(std::process::Stdio::null())
+        .output()
+        .map_err(|e| format!("cannot run ffprobe (install FFmpeg): {e}"))?;
+    if !output.status.success() {
+        return Err(format!(
+            "ffprobe failed on {}: {}",
+            path.display(),
+            String::from_utf8_lossy(&output.stderr).trim()
+        )
+        .into());
+    }
+    let text = String::from_utf8_lossy(&output.stdout);
+    let field = |key: &str| {
+        text.lines()
+            .filter_map(|l| l.split_once('='))
+            .find(|(k, _)| k.trim() == key)
+            .and_then(|(_, v)| parse_frame_rate(v))
+    };
+    field("avg_frame_rate")
+        .or_else(|| field("r_frame_rate"))
+        .ok_or_else(|| format!("{} has no video stream with a frame rate", path.display()).into())
+}
+
+/// Read one whitespace-delimited PPM header token. Returns `None` at clean EOF.
+fn read_ppm_token(reader: &mut impl io::Read) -> io::Result<Option<String>> {
+    let mut token = Vec::new();
+    let mut byte = [0u8; 1];
+    loop {
+        if reader.read(&mut byte)? == 0 {
+            return if token.is_empty() {
+                Ok(None)
+            } else {
+                Ok(Some(String::from_utf8_lossy(&token).into_owned()))
+            };
+        }
+        if byte[0].is_ascii_whitespace() {
+            if !token.is_empty() {
+                return Ok(Some(String::from_utf8_lossy(&token).into_owned()));
+            }
+        } else if byte[0] == b'#' && token.is_empty() {
+            while reader.read(&mut byte)? != 0 && byte[0] != b'\n' {}
+        } else {
+            token.push(byte[0]);
+        }
+    }
+}
+
+/// Next RGB24 frame from an ffmpeg `image2pipe`/`ppm` stream, or `None` at EOF.
+fn read_ppm_frame(reader: &mut impl io::Read) -> io::Result<Option<(u32, u32, Vec<u8>)>> {
+    let bad = |m: &str| io::Error::new(io::ErrorKind::InvalidData, m.to_string());
+    let Some(magic) = read_ppm_token(reader)? else {
+        return Ok(None);
+    };
+    if magic != "P6" {
+        return Err(bad("unexpected frame header from ffmpeg"));
+    }
+    let mut number = || -> io::Result<u32> {
+        read_ppm_token(reader)?
+            .and_then(|t| t.parse().ok())
+            .ok_or_else(|| bad("truncated frame header from ffmpeg"))
+    };
+    let (width, height, maxval) = (number()?, number()?, number()?);
+    if maxval != 255 || width == 0 || height == 0 {
+        return Err(bad("unsupported frame format from ffmpeg"));
+    }
+    let len = (width as usize)
+        .checked_mul(height as usize)
+        .and_then(|n| n.checked_mul(3))
+        .ok_or_else(|| bad("frame too large"))?;
+    let mut data = vec![0u8; len];
+    reader.read_exact(&mut data)?;
+    Ok(Some((width, height, data)))
+}
+
+/// Decode `path` with ffmpeg and run detection on every `every_n`-th frame,
+/// one frame in memory at a time. Returns `(frame index, result)` pairs.
+fn detect_video_frames(
+    handle: &engine_dispatch::ModelHandle,
+    path: &Path,
+    every_n: u64,
+    opts: &DetectOpts,
+) -> Result<Vec<(u64, DetectResult)>, Box<dyn std::error::Error>> {
+    let mut child = std::process::Command::new("ffmpeg")
+        .args(["-nostdin", "-hide_banner", "-loglevel", "error", "-i"])
+        .arg(ffmpeg_file_arg(path)?)
+        .args([
+            "-map",
+            "0:v:0",
+            "-vsync",
+            "0",
+            "-f",
+            "image2pipe",
+            "-pix_fmt",
+            "rgb24",
+            "-vcodec",
+            "ppm",
+            "-",
+        ])
+        .stdin(std::process::Stdio::null())
+        .stdout(std::process::Stdio::piped())
+        .stderr(std::process::Stdio::piped())
+        .spawn()
+        .map_err(|e| format!("cannot run ffmpeg (install FFmpeg): {e}"))?;
+    let mut stderr = child.stderr.take().expect("piped stderr");
+    let stderr_thread = std::thread::spawn(move || {
+        let mut text = String::new();
+        let _ = io::Read::read_to_string(&mut stderr, &mut text);
+        text
+    });
+    let mut stdout = io::BufReader::new(child.stdout.take().expect("piped stdout"));
+
+    let mut results = Vec::new();
+    let mut index = 0u64;
+    let outcome = (|| -> Result<(), Box<dyn std::error::Error>> {
+        while let Some((width, height, data)) = read_ppm_frame(&mut stdout)? {
+            if index.is_multiple_of(every_n) {
+                let image = ImageInput::Raw {
+                    data,
+                    width,
+                    height,
+                    stride: width * 3,
+                    format: engine_dispatch::PixelFormat::Rgb,
+                };
+                let result = detect::detect(handle, &image, opts)
+                    .map_err(|e| format!("{} frame {index}: {e}", path.display()))?;
+                results.push((index, result));
+            }
+            index += 1;
+        }
+        Ok(())
+    })();
+    if outcome.is_err() {
+        let _ = child.kill();
+    }
+    let status = child.wait()?;
+    let stderr_text = stderr_thread.join().unwrap_or_default();
+    outcome?;
+    if !status.success() {
+        return Err(format!(
+            "ffmpeg failed on {}: {}",
+            path.display(),
+            stderr_text.trim()
+        )
+        .into());
+    }
+    if index == 0 {
+        return Err(format!("{} contains no decodable video frames", path.display()).into());
+    }
+    Ok(results)
+}
+
+fn cmd_detect_video_with_engine(
+    engine: &Engine,
+    quiet: bool,
+    args: &DetectVideoArgs,
+) -> Result<(), Box<dyn std::error::Error>> {
+    let catalog_default = engine.resolve_default_model(ModelType::Detector);
+    let model_id = select_detect_model_id(args.model.as_deref(), catalog_default.as_deref());
+    let handle = engine.get_or_load_model(&model_id)?;
+    let opts = DetectOpts {
+        confidence_threshold: args.threshold,
+        max_detections: args.max_detections,
+    };
+
+    let mut videos = Vec::with_capacity(args.input.len());
+    for path in &args.input {
+        if !quiet {
+            eprintln!("Processing {}", path.display());
+        }
+        let frame_rate = probe_frame_rate(path)?;
+        let frames = detect_video_frames(&handle, path, args.every_n, &opts)?;
+        videos.push((path.clone(), frame_rate, frames));
+    }
+
+    let entries: Vec<engine_dispatch::export::MegadetVideo<'_>> = videos
+        .iter()
+        .map(
+            |(path, frame_rate, frames)| engine_dispatch::export::MegadetVideo {
+                path,
+                frame_rate: *frame_rate,
+                frames,
+            },
+        )
+        .collect();
+    let mut writer: Box<dyn Write> = if let Some(ref path) = args.export_output {
+        ensure_parent_dir(path)?;
+        Box::new(std::fs::File::create(path)?)
+    } else {
+        Box::new(io::stdout().lock())
+    };
+    match args.export_format {
+        VideoExportFormat::Megadet => {
+            engine_dispatch::export::to_megadet_video(&entries, &model_id, &mut writer)?
+        }
+    }
+    writer.flush()?;
     Ok(())
 }
 
@@ -4823,5 +5383,112 @@ mod tests {
         fs::create_dir(&model).unwrap();
         fs::write(model.join("ensemble.toml"), "[ensemble]\n").unwrap();
         check_model_dir_populated(root.path()).unwrap();
+    }
+
+    // -----------------------------------------------------------------------
+    // Regression: --sort-output preflights destination ancestors so a
+    // conflict on a later file leaves DEST untouched.
+    // -----------------------------------------------------------------------
+
+    fn sort_hit() -> DetectResult {
+        DetectResult {
+            detections: vec![engine_dispatch::Detection::new(
+                engine_dispatch::BBox {
+                    x_min: 0.1,
+                    y_min: 0.1,
+                    x_max: 0.2,
+                    y_max: 0.2,
+                },
+                "animal".to_string(),
+                0,
+                0.9,
+            )],
+            image_width: 10,
+            image_height: 10,
+            processing_time_ms: 1.0,
+        }
+    }
+
+    fn sort_fixture(rels: &[&str]) -> (tempfile::TempDir, PathBuf, PathBuf) {
+        let tmp = tempfile::tempdir().unwrap();
+        let root = tmp.path().join("in");
+        let dest = tmp.path().join("out");
+        for rel in rels {
+            let p = root.join(rel);
+            fs::create_dir_all(p.parent().unwrap()).unwrap();
+            fs::write(&p, rel.as_bytes()).unwrap();
+        }
+        fs::create_dir_all(&dest).unwrap();
+        (tmp, root, dest)
+    }
+
+    fn sort_collected(plan: &SortPlan) -> Vec<(PathBuf, DetectResult)> {
+        plan.files.iter().map(|f| (f.clone(), sort_hit())).collect()
+    }
+
+    #[test]
+    fn sort_multi_file_parent_conflict_leaves_dest_untouched() {
+        let (_tmp, root, dest) = sort_fixture(&["a.jpg", "sub/b.jpg"]);
+        fs::create_dir_all(dest.join("detected")).unwrap();
+        fs::write(dest.join("detected/sub"), b"not a dir").unwrap();
+        let plan = SortPlan::prepare(&root, &dest, true).unwrap();
+        let err = plan
+            .copy_sorted(&sort_collected(&plan))
+            .expect_err("parent conflict must fail")
+            .to_string();
+        assert!(
+            err.contains(&dest.join("detected/sub").display().to_string()),
+            "error must name the offending path: {err}"
+        );
+        assert!(
+            !dest.join("detected/a.jpg").exists(),
+            "a.jpg must not be copied when a later file conflicts"
+        );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn sort_symlinked_parent_is_rejected_before_creating_dirs() {
+        let (tmp, root, dest) = sort_fixture(&["a.jpg", "sub/deep/b.jpg"]);
+        let outside = tmp.path().join("outside");
+        fs::create_dir_all(&outside).unwrap();
+        fs::create_dir_all(dest.join("detected")).unwrap();
+        std::os::unix::fs::symlink(&outside, dest.join("detected/sub")).unwrap();
+        let plan = SortPlan::prepare(&root, &dest, true).unwrap();
+        let err = plan
+            .copy_sorted(&sort_collected(&plan))
+            .expect_err("symlinked parent must fail")
+            .to_string();
+        assert!(
+            err.contains(&dest.join("detected/sub").display().to_string()),
+            "error must name the offending path: {err}"
+        );
+        assert_eq!(fs::read_dir(&outside).unwrap().count(), 0);
+        assert!(!dest.join("detected/a.jpg").exists());
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn sort_copy_failure_removes_partial_file_and_names_it() {
+        let (_tmp, root, dest) = sort_fixture(&[]);
+        // A directory opens on Unix but fails on read, so io::copy errors
+        // after the destination file was created.
+        fs::create_dir_all(root.join("broken.jpg")).unwrap();
+        let plan = SortPlan {
+            files: vec![root.join("broken.jpg")],
+            rels: vec![PathBuf::from("broken.jpg")],
+            dest_display: dest.clone(),
+            dest_canonical: fs::canonicalize(&dest).unwrap(),
+        };
+        let err = plan
+            .copy_sorted(&sort_collected(&plan))
+            .expect_err("copy must fail")
+            .to_string();
+        let target = dest.join("detected/broken.jpg");
+        assert!(
+            err.contains(&target.display().to_string()),
+            "error must name the destination: {err}"
+        );
+        assert!(!target.exists(), "partial file must be removed");
     }
 }

@@ -42,6 +42,11 @@ pub(crate) fn validate_image_encoder(manifest: &ModelManifest) -> Result<()> {
 pub fn embed(handle: &ModelHandle, image: &ImageInput) -> Result<EmbedResult> {
     let inner = handle.pin_inner()?;
     validate_image_encoder(&inner.manifest)?;
+    let cropped = sparrow_engine_core::preprocess::apply_banner_crop(
+        image,
+        inner.manifest.banner_crop.as_ref(),
+    )?;
+    let image = &*cropped.image;
     let engine_inner = handle
         .engine_ref
         .upgrade()
@@ -53,14 +58,22 @@ pub fn embed(handle: &ModelHandle, image: &ImageInput) -> Result<EmbedResult> {
                 .decoder
                 .lock()
                 .map_err(|_| SparrowEngineError::Ort("engine JpegDecoder lock poisoned".into()))?;
-            model.embed(
-                &engine_inner.ctx,
-                &engine_inner.letterbox,
-                &engine_inner.resize,
-                &engine_inner.resize_crop,
-                &mut decoder_guard,
-                image,
-            )
+            model
+                .embed(
+                    &engine_inner.ctx,
+                    &engine_inner.letterbox,
+                    &engine_inner.resize,
+                    &engine_inner.resize_crop,
+                    &mut decoder_guard,
+                    image,
+                )
+                .map(|mut result| {
+                    if let Some((width, height)) = cropped.original_size {
+                        result.image_width = width;
+                        result.image_height = height;
+                    }
+                    result
+                })
         }
         LoadedModelInner::Yolo(_)
         | LoadedModelInner::Tiled(_)
@@ -70,12 +83,10 @@ pub fn embed(handle: &ModelHandle, image: &ImageInput) -> Result<EmbedResult> {
         }),
         LoadedModelInner::Audio(_)
         | LoadedModelInner::AudioRaw(_)
-        | LoadedModelInner::AudioEvent(_) => {
-            Err(SparrowEngineError::IsAudioModel {
-                id: inner.manifest.id.clone(),
-                method: inner.manifest.preprocess_method.as_str().to_string(),
-            })
-        }
+        | LoadedModelInner::AudioEvent(_) => Err(SparrowEngineError::IsAudioModel {
+            id: inner.manifest.id.clone(),
+            method: inner.manifest.preprocess_method.as_str().to_string(),
+        }),
     }
 }
 
@@ -151,14 +162,22 @@ pub fn embed_batch(handle: &ModelHandle, images: &[ImageInput]) -> Result<Vec<Em
     // caller's input order regardless of how the work was split.
     let decode_chunk = |chunk: &[ImageInput]| -> Result<Vec<PreprocessedImage>> {
         let preprocess_with = |decoder: &mut JpegDecoder, image: &ImageInput| {
-            model.preprocess(
+            let cropped = sparrow_engine_core::preprocess::apply_banner_crop(
+                image,
+                inner.manifest.banner_crop.as_ref(),
+            )?;
+            let mut prepared = model.preprocess(
                 &engine_inner.ctx,
                 &engine_inner.letterbox,
                 &engine_inner.resize,
                 &engine_inner.resize_crop,
                 decoder,
-                image,
-            )
+                &cropped.image,
+            )?;
+            if let Some((width, height)) = cropped.original_size {
+                prepared.set_original_size(width, height);
+            }
+            Ok(prepared)
         };
 
         let workers = engine_inner.decoder_pool.len();
@@ -309,6 +328,7 @@ mod tests {
             channel_order: None,
             interpolation: None,
             resize_crop: None,
+            banner_crop: None,
             crop: None,
             precision: Precision::Fp32,
             model_file_fp16: None,

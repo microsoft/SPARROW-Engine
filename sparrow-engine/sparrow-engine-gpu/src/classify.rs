@@ -8,7 +8,9 @@
 //! [`crate::models::classifier::JpegDecoder`] from `EngineInner`.
 
 use sparrow_engine_types::error::{Result, SparrowEngineError};
-use sparrow_engine_types::manifest::{ModelManifest, PostprocessMethod, PreprocessMethod};
+use sparrow_engine_types::manifest::{
+    BannerCrop, ModelManifest, PostprocessMethod, PreprocessMethod,
+};
 use sparrow_engine_types::types::{ClassifyOpts, ClassifyResult, ImageInput};
 
 use crate::engine::{LoadedModelInner, ModelHandle};
@@ -62,8 +64,49 @@ pub fn classify(
     image: &ImageInput,
     opts: &ClassifyOpts,
 ) -> Result<ClassifyResult> {
+    classify_with_banner(handle, image, opts, BannerMode::Apply)
+}
+
+/// Whether the manifest's whole-frame banner crop applies to the inputs.
+///
+/// Detector crops in the pipeline are already cut from the frame, so their
+/// top and bottom rows are animal pixels, not a camera banner.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum BannerMode {
+    Apply,
+    Skip,
+}
+
+impl BannerMode {
+    fn banner(self, manifest: &ModelManifest) -> Option<&BannerCrop> {
+        match self {
+            Self::Apply => manifest.banner_crop.as_ref(),
+            Self::Skip => None,
+        }
+    }
+}
+
+/// Report the pre-banner frame size instead of the cropped one.
+fn restore_original_size(result: &mut ClassifyResult, original_size: Option<(u32, u32)>) {
+    if let Some((width, height)) = original_size {
+        result.image_width = width;
+        result.image_height = height;
+    }
+}
+
+fn classify_with_banner(
+    handle: &ModelHandle,
+    image: &ImageInput,
+    opts: &ClassifyOpts,
+    banner_mode: BannerMode,
+) -> Result<ClassifyResult> {
     let inner = handle.pin_inner()?;
     validate_vision_classifier(&inner.manifest)?;
+    let cropped = sparrow_engine_core::preprocess::apply_banner_crop(
+        image,
+        banner_mode.banner(&inner.manifest),
+    )?;
+    let image = &*cropped.image;
 
     let engine_inner = handle
         .engine_ref
@@ -76,15 +119,20 @@ pub fn classify(
                 .decoder
                 .lock()
                 .map_err(|_| SparrowEngineError::Ort("engine JpegDecoder lock poisoned".into()))?;
-            model.classify(
-                &engine_inner.ctx,
-                &engine_inner.center_crop,
-                &engine_inner.resize,
-                &engine_inner.resize_crop,
-                &mut decoder_guard,
-                image,
-                opts,
-            )
+            model
+                .classify(
+                    &engine_inner.ctx,
+                    &engine_inner.center_crop,
+                    &engine_inner.resize,
+                    &engine_inner.resize_crop,
+                    &mut decoder_guard,
+                    image,
+                    opts,
+                )
+                .map(|mut result| {
+                    restore_original_size(&mut result, cropped.original_size);
+                    result
+                })
         }
         LoadedModelInner::Yolo(_) | LoadedModelInner::Tiled(_) | LoadedModelInner::Encoder(_) => {
             Err(SparrowEngineError::NotAClassifier {
@@ -94,12 +142,10 @@ pub fn classify(
         }
         LoadedModelInner::Audio(_)
         | LoadedModelInner::AudioRaw(_)
-        | LoadedModelInner::AudioEvent(_) => {
-            Err(SparrowEngineError::IsAudioModel {
-                id: inner.manifest.id.clone(),
-                method: inner.manifest.preprocess_method.as_str().to_string(),
-            })
-        }
+        | LoadedModelInner::AudioEvent(_) => Err(SparrowEngineError::IsAudioModel {
+            id: inner.manifest.id.clone(),
+            method: inner.manifest.preprocess_method.as_str().to_string(),
+        }),
     }
 }
 
@@ -113,6 +159,27 @@ pub fn classify_batch(
     images: &[ImageInput],
     opts: &ClassifyOpts,
     batch_size: usize,
+) -> Result<Vec<std::result::Result<ClassifyResult, SparrowEngineError>>> {
+    classify_batch_with_banner(handle, images, opts, batch_size, BannerMode::Apply)
+}
+
+/// [`classify_batch`] for pipeline detector crops: the manifest banner crop
+/// is skipped because the crops no longer contain the frame's banner rows.
+pub(crate) fn classify_crop_batch(
+    handle: &ModelHandle,
+    images: &[ImageInput],
+    opts: &ClassifyOpts,
+    batch_size: usize,
+) -> Result<Vec<std::result::Result<ClassifyResult, SparrowEngineError>>> {
+    classify_batch_with_banner(handle, images, opts, batch_size, BannerMode::Skip)
+}
+
+fn classify_batch_with_banner(
+    handle: &ModelHandle,
+    images: &[ImageInput],
+    opts: &ClassifyOpts,
+    batch_size: usize,
+    banner_mode: BannerMode,
 ) -> Result<Vec<std::result::Result<ClassifyResult, SparrowEngineError>>> {
     let inner = handle.pin_inner()?;
     validate_vision_classifier(&inner.manifest)?;
@@ -142,10 +209,29 @@ pub fn classify_batch(
     let mut results = Vec::with_capacity(images.len());
     for chunk in images.chunks(chunk_size) {
         if chunk.len() == 1 {
-            results.push(classify(handle, &chunk[0], opts));
+            results.push(classify_with_banner(handle, &chunk[0], opts, banner_mode));
             continue;
         }
-        let batch_attempt = model.classify_batch(&engine_inner.ctx, chunk, opts);
+        // Banner-crop failures fall back to the per-image path so each slot
+        // reports its own error.
+        let batch_attempt = match banner_mode.banner(&inner.manifest) {
+            None => model.classify_batch(&engine_inner.ctx, chunk, opts),
+            Some(banner) => chunk
+                .iter()
+                .map(|image| {
+                    sparrow_engine_core::preprocess::apply_banner_crop(image, Some(banner))
+                        .map(|cropped| (cropped.image.into_owned(), cropped.original_size))
+                })
+                .collect::<Result<Vec<_>>>()
+                .and_then(|cropped| {
+                    let (images, sizes): (Vec<_>, Vec<_>) = cropped.into_iter().unzip();
+                    let mut results = model.classify_batch(&engine_inner.ctx, &images, opts)?;
+                    for (result, size) in results.iter_mut().zip(sizes) {
+                        restore_original_size(result, size);
+                    }
+                    Ok(results)
+                }),
+        };
         match batch_attempt {
             Ok(chunk_results) if chunk_results.len() == chunk.len() => {
                 results.extend(chunk_results.into_iter().map(Ok));
@@ -190,6 +276,7 @@ mod tests {
             id: "fake_yolo".into(),
             interpolation: None,
             resize_crop: None,
+            banner_crop: None,
             crop: None,
             format: "onnx".into(),
             model_file: "model.onnx".into(),

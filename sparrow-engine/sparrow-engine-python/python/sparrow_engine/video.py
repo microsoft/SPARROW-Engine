@@ -7,6 +7,7 @@ and model defaults are identical to image inference.
 """
 from __future__ import annotations
 
+import json
 import tempfile
 import time
 from dataclasses import dataclass
@@ -25,6 +26,7 @@ __all__ = [
     "iter_video",
     "detect_webcam",
     "draw_detections",
+    "export_video",
 ]
 
 _INSTALL_HINT = (
@@ -343,3 +345,75 @@ def draw_detections(
                 cv2.LINE_AA,
             )
     return out
+
+
+def _video_frame_rate(path: Union[str, Path]) -> float:
+    cv2 = _cv2()
+    if not Path(path).is_file():
+        raise FileNotFoundError(f"video not found: {path}")
+    cap = cv2.VideoCapture(str(path))
+    try:
+        if not cap.isOpened():
+            raise ValueError(f"cannot open video: {path}")
+        fps = float(cap.get(cv2.CAP_PROP_FPS) or 0.0)
+    finally:
+        cap.release()
+    if not fps > 0:
+        raise ValueError(f"cannot read the frame rate of {path}")
+    return fps
+
+
+def export_video(
+    videos: list[tuple[Union[str, Path], list[FrameResult]]],
+    output: Optional[Union[str, Path]] = None,
+    model_id: Optional[str] = None,
+) -> str:
+    """Export video detections as MegaDetector v1.5 video JSON (read by Timelapse).
+
+    ``videos`` is a list of ``(video_path, frames)`` pairs, where ``frames`` are the
+    :class:`FrameResult` objects from :func:`detect_video` / :func:`iter_video`. Each
+    video becomes one ``images`` entry with ``file`` (the path as given),
+    ``frame_rate`` (read from the file), ``frames_processed`` (every sampled frame
+    index, including frames without detections) and ``detections`` whose items carry
+    ``frame_number``. Categories and boxes match :func:`sparrow_engine.export` with
+    ``format="megadet"``. ``model_id`` is required. Returns the JSON text and also
+    writes it to ``output`` when set.
+    """
+    from sparrow_engine import export as _export
+
+    if model_id is None:
+        raise ValueError("model_id is required for megadet video export")
+
+    doc: Optional[dict[str, Any]] = None
+    images = []
+    for video_path, frames in videos:
+        ordered = sorted(frames, key=lambda f: f.index)
+        per_frame = json.loads(
+            _export(
+                [(f"{video_path}#frame={f.index}", f.result) for f in ordered],
+                "megadet",
+                model_id=model_id,
+            )
+        )
+        if doc is None:
+            doc = per_frame
+        detections = []
+        for frame, image in zip(ordered, per_frame["images"]):
+            for det in image.get("detections", []):
+                detections.append({**det, "frame_number": frame.index})
+        images.append(
+            {
+                "file": str(video_path),
+                "frame_rate": _video_frame_rate(video_path),
+                "frames_processed": [f.index for f in ordered],
+                "max_detection_conf": max((d["conf"] for d in detections), default=0.0),
+                "detections": detections,
+            }
+        )
+    if doc is None:
+        doc = json.loads(_export([], "megadet", model_id=model_id))
+    doc["images"] = images
+    text = json.dumps(doc, indent=2)
+    if output is not None:
+        Path(output).write_text(text, encoding="utf-8", newline="")
+    return text

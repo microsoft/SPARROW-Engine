@@ -56,6 +56,24 @@ const IMAGENET_STD: [f32; 3] = [0.229, 0.224, 0.225];
 // Public entry point
 // ---------------------------------------------------------------------------
 
+/// Apply an optional manifest banner crop, then [`preprocess`].
+///
+/// The returned meta reports the frame size before the banner crop, so
+/// results describe the caller's image rather than the cropped one.
+pub fn preprocess_with_banner(
+    image: &ImageInput,
+    config: &PreprocessConfig,
+    banner: Option<&sparrow_engine_types::manifest::BannerCrop>,
+) -> Result<PreprocessResult> {
+    let cropped = sparrow_engine_core::preprocess::apply_banner_crop(image, banner)?;
+    let mut prep = preprocess(&cropped.image, config)?;
+    if let Some((width, height)) = cropped.original_size {
+        prep.meta.original_width = width;
+        prep.meta.original_height = height;
+    }
+    Ok(prep)
+}
+
 /// Preprocess an image for model inference.
 ///
 /// Steps: decode → resize/letterbox → normalize → layout conversion → tensor.
@@ -497,6 +515,11 @@ fn normalize_pixel(r: u8, g: u8, b: u8, norm: &Normalization) -> (f32, f32, f32)
             (b as f32 / 255.0 - IMAGENET_MEAN[2]) / IMAGENET_STD[2],
         ),
         Normalization::None => (r as f32, g as f32, b as f32),
+        Normalization::MeanStd { mean, std } => (
+            (r as f32 / 255.0 - mean[0]) / std[0],
+            (g as f32 / 255.0 - mean[1]) / std[1],
+            (b as f32 / 255.0 - mean[2]) / std[2],
+        ),
     }
 }
 
@@ -510,6 +533,11 @@ fn normalize_pixel_f32(r: f32, g: f32, b: f32, norm: &Normalization) -> (f32, f3
             (b / 255.0 - IMAGENET_MEAN[2]) / IMAGENET_STD[2],
         ),
         Normalization::None => (r, g, b),
+        Normalization::MeanStd { mean, std } => (
+            (r / 255.0 - mean[0]) / std[0],
+            (g / 255.0 - mean[1]) / std[1],
+            (b / 255.0 - mean[2]) / std[2],
+        ),
     }
 }
 

@@ -254,6 +254,7 @@ from sparrow_engine.video import (
     detect_video,
     detect_webcam,
     draw_detections,
+    export_video,
     iter_video,
 )
 
@@ -296,6 +297,7 @@ __all__ = [
     "iter_video",
     "detect_webcam",
     "draw_detections",
+    "export_video",
     # Types (re-exported for isinstance checks and type annotations)
     "BBox",
     "Detection",

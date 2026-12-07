@@ -12,7 +12,7 @@ use ort::value::ValueType;
 use crate::detect::preprocess_config_from_manifest;
 use crate::engine::ModelHandle;
 use crate::error::{Result, SparrowEngineError};
-use crate::manifest::{ModelManifest, PostprocessMethod, PreprocessMethod};
+use crate::manifest::{BannerCrop, ModelManifest, PostprocessMethod, PreprocessMethod};
 use crate::postprocess;
 use crate::preprocess;
 use crate::types::{ClassifyOpts, ClassifyResult, ImageInput};
@@ -70,6 +70,34 @@ pub fn classify(
     image: &ImageInput,
     opts: &ClassifyOpts,
 ) -> Result<ClassifyResult> {
+    classify_with_banner(handle, image, opts, BannerMode::Apply)
+}
+
+/// Whether the manifest's whole-frame banner crop applies to the inputs.
+///
+/// Detector crops in the pipeline are already cut from the frame, so their
+/// top and bottom rows are animal pixels, not a camera banner.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum BannerMode {
+    Apply,
+    Skip,
+}
+
+impl BannerMode {
+    fn banner(self, manifest: &ModelManifest) -> Option<&BannerCrop> {
+        match self {
+            Self::Apply => manifest.banner_crop.as_ref(),
+            Self::Skip => None,
+        }
+    }
+}
+
+fn classify_with_banner(
+    handle: &ModelHandle,
+    image: &ImageInput,
+    opts: &ClassifyOpts,
+    banner_mode: BannerMode,
+) -> Result<ClassifyResult> {
     let start = Instant::now();
 
     // 1. Validate model type: reject audio and non-classifier models.
@@ -82,7 +110,7 @@ pub fn classify(
 
     // 3. Preprocess.
     let config = preprocess_config_from_manifest(manifest)?;
-    let prep = preprocess::preprocess(image, &config)?;
+    let prep = preprocess::preprocess_with_banner(image, &config, banner_mode.banner(manifest))?;
     let original_width = prep.meta.original_width;
     let original_height = prep.meta.original_height;
 
@@ -169,6 +197,27 @@ pub fn classify_batch(
     opts: &ClassifyOpts,
     batch_size: usize,
 ) -> Result<Vec<std::result::Result<ClassifyResult, SparrowEngineError>>> {
+    classify_batch_with_banner(handle, images, opts, batch_size, BannerMode::Apply)
+}
+
+/// [`classify_batch`] for pipeline detector crops: the manifest banner crop
+/// is skipped because the crops no longer contain the frame's banner rows.
+pub(crate) fn classify_crop_batch(
+    handle: &ModelHandle,
+    images: &[ImageInput],
+    opts: &ClassifyOpts,
+    batch_size: usize,
+) -> Result<Vec<std::result::Result<ClassifyResult, SparrowEngineError>>> {
+    classify_batch_with_banner(handle, images, opts, batch_size, BannerMode::Skip)
+}
+
+fn classify_batch_with_banner(
+    handle: &ModelHandle,
+    images: &[ImageInput],
+    opts: &ClassifyOpts,
+    batch_size: usize,
+    banner_mode: BannerMode,
+) -> Result<Vec<std::result::Result<ClassifyResult, SparrowEngineError>>> {
     let manifest = &handle.manifest;
     validate_vision_classifier(manifest)?;
     let session = handle.pin_session()?;
@@ -196,11 +245,15 @@ pub fn classify_batch(
     let mut results = Vec::with_capacity(images.len());
     for chunk in images.chunks(chunk_size) {
         if chunk.len() == 1 || static_batch_one {
-            results.extend(chunk.iter().map(|image| classify(handle, image, opts)));
+            results.extend(
+                chunk
+                    .iter()
+                    .map(|image| classify_with_banner(handle, image, opts, banner_mode)),
+            );
             continue;
         }
 
-        match classify_batch_chunk(handle, chunk, opts) {
+        match classify_batch_chunk(handle, chunk, opts, banner_mode) {
             Ok(chunk_results) if chunk_results.len() == chunk.len() => {
                 results.extend(chunk_results.into_iter().map(Ok));
             }
@@ -211,7 +264,11 @@ pub fn classify_batch(
                     actual = chunk_results.len(),
                     "classifier batch returned the wrong result count; retrying per crop"
                 );
-                results.extend(chunk.iter().map(|image| classify(handle, image, opts)));
+                results.extend(
+                    chunk
+                        .iter()
+                        .map(|image| classify_with_banner(handle, image, opts, banner_mode)),
+                );
             }
             Err(error) => {
                 tracing::warn!(
@@ -220,7 +277,11 @@ pub fn classify_batch(
                     error = %error,
                     "classifier batch failed; retrying per crop"
                 );
-                results.extend(chunk.iter().map(|image| classify(handle, image, opts)));
+                results.extend(
+                    chunk
+                        .iter()
+                        .map(|image| classify_with_banner(handle, image, opts, banner_mode)),
+                );
             }
         }
     }
@@ -231,6 +292,7 @@ fn classify_batch_chunk(
     handle: &ModelHandle,
     images: &[ImageInput],
     opts: &ClassifyOpts,
+    banner_mode: BannerMode,
 ) -> Result<Vec<ClassifyResult>> {
     let start = Instant::now();
     let manifest = &handle.manifest;
@@ -240,7 +302,11 @@ fn classify_batch_chunk(
 
     let mut preps = Vec::with_capacity(images.len());
     for image in images {
-        preps.push(preprocess::preprocess(image, &config)?);
+        preps.push(preprocess::preprocess_with_banner(
+            image,
+            &config,
+            banner_mode.banner(manifest),
+        )?);
     }
     let views: Vec<_> = preps.iter().map(|prep| prep.tensor.view()).collect();
     let batch_tensor = ndarray::concatenate(Axis(0), &views).map_err(|error| {

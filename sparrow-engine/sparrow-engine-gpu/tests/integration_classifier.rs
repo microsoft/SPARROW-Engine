@@ -337,6 +337,11 @@ impl CpuClassifier {
                         (b / 255.0 - 0.406) / 0.225,
                     ),
                     Normalization::None => (r, g, b),
+                    Normalization::MeanStd { mean, std } => (
+                        (r / 255.0 - mean[0]) / std[0],
+                        (g / 255.0 - mean[1]) / std[1],
+                        (b / 255.0 - mean[2]) / std[2],
+                    ),
                 };
                 if bgr {
                     tensor[[0, 0, y, x]] = c2;

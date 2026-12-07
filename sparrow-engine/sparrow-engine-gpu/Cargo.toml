@@ -115,3 +115,5 @@ realfft = "3"
 # process-global `ENGINE_EXISTS` flag does not race across `cargo test`'s
 # default thread pool. Mirrors `sparrow-engine-cpu`'s discipline.
 serial_test = "3"
+# Throwaway manifest dirs for Engine-backed unit tests (`pipeline.rs`).
+tempfile = "3"
