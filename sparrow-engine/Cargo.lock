@@ -2682,6 +2682,7 @@ dependencies = [
  "sparrow-engine-core",
  "sparrow-engine-cpu",
  "sparrow-engine-types",
+ "tempfile",
  "tracing",
  "tracing-subscriber",
 ]

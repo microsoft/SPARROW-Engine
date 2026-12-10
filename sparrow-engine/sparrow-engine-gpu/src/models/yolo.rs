@@ -1667,6 +1667,7 @@ mod tests {
             id: "test".into(),
             interpolation: None,
             resize_crop: None,
+            banner_crop: None,
             crop: None,
             format: "onnx".into(),
             model_file: "test.onnx".into(),

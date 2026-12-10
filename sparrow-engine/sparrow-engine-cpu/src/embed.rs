@@ -47,7 +47,8 @@ pub fn embed(handle: &ModelHandle, image: &ImageInput) -> Result<EmbedResult> {
     let start = Instant::now();
     validate_image_encoder(&handle.manifest)?;
     let config = preprocess_config_from_manifest(&handle.manifest)?;
-    let prepared = preprocess::preprocess(image, &config)?;
+    let prepared =
+        preprocess::preprocess_with_banner(image, &config, handle.manifest.banner_crop.as_ref())?;
     let mut results = infer_prepared(handle, std::slice::from_ref(&prepared), start)?;
     results
         .pop()
@@ -229,10 +230,21 @@ pub fn embed_batch(handle: &ModelHandle, images: &[ImageInput]) -> Result<Vec<Em
         let prepared = if workers <= 1 {
             chunk
                 .iter()
-                .map(|image| preprocess::preprocess(image, &config))
+                .map(|image| {
+                    preprocess::preprocess_with_banner(
+                        image,
+                        &config,
+                        handle.manifest.banner_crop.as_ref(),
+                    )
+                })
                 .collect::<Result<Vec<_>>>()?
         } else {
-            preprocess_parallel(chunk, &config, workers)?
+            preprocess_parallel(
+                chunk,
+                &config,
+                handle.manifest.banner_crop.as_ref(),
+                workers,
+            )?
         };
         results.extend(infer_prepared(handle, &prepared, start)?);
     }
@@ -246,6 +258,7 @@ pub fn embed_batch(handle: &ModelHandle, images: &[ImageInput]) -> Result<Vec<Em
 fn preprocess_parallel(
     chunk: &[ImageInput],
     config: &crate::preprocess::PreprocessConfig,
+    banner: Option<&sparrow_engine_types::manifest::BannerCrop>,
     workers: usize,
 ) -> Result<Vec<preprocess::PreprocessResult>> {
     use std::sync::atomic::{AtomicUsize, Ordering};
@@ -266,7 +279,8 @@ fn preprocess_parallel(
                     if index >= chunk.len() {
                         return Ok(());
                     }
-                    let prepared = preprocess::preprocess(&chunk[index], config)?;
+                    let prepared =
+                        preprocess::preprocess_with_banner(&chunk[index], config, banner)?;
                     *slots_ref[index].lock().map_err(|_| {
                         SparrowEngineError::Ort("encoder preprocess slot poisoned".into())
                     })? = Some(prepared);
@@ -423,6 +437,7 @@ mod tests {
             channel_order: None,
             interpolation: None,
             resize_crop: None,
+            banner_crop: None,
             crop: None,
             precision: Precision::Fp32,
             model_file_fp16: None,

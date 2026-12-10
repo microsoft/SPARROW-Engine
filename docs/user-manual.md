@@ -721,8 +721,51 @@ $ spe detect IMG1.jpg IMG2.jpg \
 | `--visualize` | Render annotated images. |
 | `--output-dir <dir>` | Where to write visualization (required with `--visualize`). |
 | `--show-labels` | Render `"{label} {conf:.2}"` text above each box (default off). |
+| `--root <dir>` | Folder to sort; use with `--sort-output` instead of positional inputs. |
+| `--sort-output <dir>` | Copy each image to `<dir>/detected/<relative path>` (at least one detection at or above `--threshold`) or `<dir>/empty/<relative path>`. |
 
-**Cite**: `sparrow-engine/sparrow-engine-cli/src/main.rs:121-165`.
+**Sorting a folder** (copies only; the input folder is never changed):
+
+```
+$ spe detect --root camera_card/ --sort-output sorted/ --recursive --threshold 0.2
+```
+
+| Rule | Behavior |
+|---|---|
+| Buckets | `detected/` when the image has at least one detection that passed `--threshold`; otherwise `empty/`. The relative folder structure under `--root` is kept. |
+| Originals | Copied byte for byte; nothing under `--root` is moved, renamed or edited. |
+| Existing files | Every destination is checked before the first copy. If any already exists the command fails, names that path, and copies nothing. Files are created with create-new semantics, so a file is never overwritten. |
+| Destination inside the input | Allowed (`--root photos --sort-output photos/sorted`); the destination folder is skipped while scanning. `--sort-output` may not be `--root` itself or one of its parents. |
+| Symlinks | Followed for reading like normal inputs; every write is checked to resolve inside `--sort-output`. |
+| `--recursive` | Without it only the top level of `--root` is sorted. |
+| Failed files | Images that fail to decode are skipped with a warning and not copied. |
+
+There is no graphical sorter in Sparrow Engine. Users who prefer a graphical interface can review detections in Sparrow Studio.
+
+**Cite**: `sparrow-engine/sparrow-engine-cli/src/main.rs` (`DetectArgs`, `SortPlan`); tests `sparrow-engine/sparrow-engine-cli/tests/test_detect_sort_output.rs`.
+
+### 5.1.1 `spe detect-video` — video detection with MegaDetector video export
+
+```
+$ spe detect-video --model MDV6-yolov10-e --every-n 3 \
+    --export-format megadet --export-output video_results.json clip1.mp4 clip2.avi
+```
+
+**Why**: Timelapse and other MegaDetector-compatible tools read one JSON file describing detections across video frames.
+**What**: one `images` entry per video with `file` (the path as given), `frame_rate` (from the container), `frames_processed` (every sampled 0-based frame index, including frames with no detections), `max_detection_conf`, and `detections` in the same category/`bbox` (normalized `[x, y, width, height]`) format as image `megadet` export, plus `frame_number`. Categories are `1` animal, `2` person, `3` vehicle; `info.format_version` is `"1.5"`. Image `megadet` export is unchanged and has no video fields.
+**How**: the `ffprobe` and `ffmpeg` programs (FFmpeg, must be on `PATH`) read the frame rate and decode frames to an in-memory pipe one frame at a time; frames are not written to disk. Paths are passed directly to the programs, never through a shell.
+
+| Flag | What |
+|------|------|
+| `--model <id>` | Optional; same default as `spe detect`. |
+| `--threshold <f>` / `--max-detections <n>` | Same as `spe detect`, per frame. |
+| `--every-n <n>` | Run the model on frames 0, n, 2n, … (default 1 = every frame). |
+| `--export-format megadet` | The only video export format. |
+| `--export-output <path>` | Where to write the JSON (else stdout). |
+
+Any decode or inference error stops the command with a non-zero exit code.
+
+**Cite**: `sparrow-engine/sparrow-engine-cli/src/main.rs` (`cmd_detect_video_with_engine`); `sparrow-engine/sparrow-engine-core/src/export.rs` (`to_megadet_video`); tests `sparrow-engine/sparrow-engine-cli/tests/test_detect_video_export.rs`.
 
 ---
 
@@ -963,6 +1006,7 @@ TFLite classifier is onboarded (RP-42-FU-1).
 | `iter_video(path, model=None, **same_kwargs)` | `Iterator[FrameResult]` — streaming form of `detect_video` (§6.8). |
 | `detect_webcam(source=0, model=None, *, classifier=None, pipeline_id=None, threshold=None, max_detections=None, top_k=5, every_n=1, max_frames=None, keep_frames=True)` | `Iterator[FrameResult]` from a camera index or stream URL (§6.8). |
 | `draw_detections(frame, result, *, show_labels=True, color=(0, 255, 0), thickness=2)` | `np.ndarray` — copy of a BGR frame with boxes drawn (§6.8). |
+| `export_video(videos, output=None, model_id=None)` | `str` — MegaDetector video JSON for `[(path, list[FrameResult]), ...]`; also written to `output` when set (§6.8). `model_id` required. |
 | `embed(input, model, *, recursive=False, progress_callback=None)` | `np.ndarray` (`[dim]` single / `[N, dim]` many, float32; fails closed). `model` **required**. |
 | `embed_with_meta(input, model, *, recursive=False, progress_callback=None)` | `EmbedResult` or `list[EmbedResult]` (keeps identity metadata). |
 | `embed_aligned(input, model, *, recursive=False, progress_callback=None)` | `list[Optional[np.ndarray]]` — one slot per input, `None` per failed file. |
@@ -1174,7 +1218,14 @@ for f in spe.detect_webcam(0, every_n=5, max_frames=100):
 
 The JPEG round trip adds a re-encode per frame; detection on decoded frames is equivalent in practice, but results can differ slightly from running the model on lossless extracted frames.
 
-**Cite**: `sparrow-engine/sparrow-engine-python/python/sparrow_engine/video.py`; `sparrow-engine/sparrow-engine-python/pyproject.toml` (`[project.optional-dependencies] video`); tests `sparrow-engine/sparrow-engine-python/tests/test_video.py`.
+**Export for Timelapse**: `export_video` writes the MegaDetector video JSON described in §5.1.1 (`frame_rate` read from the file with OpenCV, `frames_processed` = the sampled `FrameResult.index` values, detections with `frame_number`, same categories and boxes as `export(..., "megadet")`):
+
+```python
+frames = spe.detect_video("trail.mp4", "MDV6-yolov10-e", every_n=3)
+spe.export_video([("trail.mp4", frames)], output="trail.json", model_id="MDV6-yolov10-e")
+```
+
+**Cite**: `sparrow-engine/sparrow-engine-python/python/sparrow_engine/video.py`; `sparrow-engine/sparrow-engine-python/pyproject.toml` (`[project.optional-dependencies] video`); tests `sparrow-engine/sparrow-engine-python/tests/test_video.py`, `sparrow-engine/sparrow-engine-python/tests/test_video_export.py`.
 
 ---
 
@@ -1784,6 +1835,17 @@ When `frames_per_window > 1`, stride must equal window duration so overlapping
 windows cannot duplicate sub-frame predictions. The ONNX output must be
 `[batch, classes]` for one frame or `[batch, frames, classes]`.
 
+For whole-frame image classifiers and encoders, `[preprocessing]` accepts
+`banner_crop = { top = 0.03, bottom = 0.035 }`. The fractions refer to the
+original image height. The engine rounds each row count to the nearest
+integer (ties to even), removes those rows, then resizes the remaining image.
+Omit this option if the model graph already removes the banner.
+
+To normalize with the checkpoint's own statistics, set `normalization = "mean_std"`
+and provide `mean` and `std`, each with three channel values in `[preprocessing]`.
+The engine computes `(pixel / 255 - mean) / std` per channel; do not also fold
+that operation into the graph.
+
 Image classifiers used after a detector may declare:
 
 ```toml
@@ -1796,6 +1858,8 @@ batch_size = 4
 `round_clamp` retains the original rounded-edge, minimum-2-pixel crop.
 `truncate_extent` requires detector source-pixel geometry and reproduces the
 DeepForest/rasterio origin-and-extent truncation rule with a 1-pixel minimum.
+`square_expand` extends the shorter side of the detection box on both ends,
+then clips it at the image boundary (DeepFaune). Omit `expand_pixels` for this mode.
 The section affects pipeline crops only; standalone classification is unchanged.
 
 ---

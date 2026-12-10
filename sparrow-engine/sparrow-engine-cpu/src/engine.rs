@@ -2062,6 +2062,7 @@ mod tests {
             channel_order: Some(manifest::ChannelOrder::Rgb),
             interpolation: None,
             resize_crop: None,
+            banner_crop: None,
             crop: None,
             precision: manifest::Precision::Fp32,
             inference_strategy: manifest::InferenceStrategy::Single,

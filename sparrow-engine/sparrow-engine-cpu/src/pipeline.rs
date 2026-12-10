@@ -11,7 +11,7 @@ use crate::classify;
 use crate::detect;
 use crate::engine::{Engine, ModelHandle};
 use crate::error::{Result, SparrowEngineError};
-use crate::manifest::{CropConfig, PipelineManifest, PipelineRole};
+use crate::manifest::{PipelineManifest, PipelineRole};
 use sparrow_engine_core::crop::{crop_region, crop_window, extract_crop, CropError};
 use sparrow_engine_core::pipeline_compat::validate_pipeline_compat;
 
@@ -162,17 +162,44 @@ fn run_pipeline_with_handles(
     };
 
     let decoded = sparrow_engine_core::preprocess::decode_to_rgb(image)?;
-    let image_width = decoded.width();
-    let image_height = decoded.height();
-    let crop_config = classifier_handle
-        .manifest()
-        .crop
-        .unwrap_or_else(CropConfig::default);
-    let mut detections: Vec<PipelineDetection> = detect_result
+    let detections = detect_result
         .detections
         .into_iter()
         .map(|detection| PipelineDetection::new(detection, None))
         .collect();
+    let detections = classify_detection_crops(
+        detector_handle.model_id(),
+        classifier_handle,
+        &decoded,
+        detections,
+        classify_opts,
+    );
+
+    Ok(PipelineResult {
+        pipeline_id,
+        detections,
+        image_width: detect_result.image_width,
+        image_height: detect_result.image_height,
+        processing_time_ms: start.elapsed().as_secs_f32() * 1000.0,
+        stage_provenance: provenance,
+    })
+}
+
+/// Crop each detection out of the decoded frame and classify the crops.
+///
+/// The crops come from the full frame, so the classifier's `banner_crop` is
+/// not applied to them: a camera banner spans the frame's top or bottom
+/// edge, not each detection's box.
+fn classify_detection_crops(
+    detector_id: &str,
+    classifier_handle: &ModelHandle,
+    decoded: &image::RgbImage,
+    mut detections: Vec<PipelineDetection>,
+    classify_opts: &ClassifyOpts,
+) -> Vec<PipelineDetection> {
+    let image_width = decoded.width();
+    let image_height = decoded.height();
+    let crop_config = classifier_handle.manifest().crop.unwrap_or_default();
     let mut crop_inputs = Vec::new();
     let mut crop_indices = Vec::new();
 
@@ -180,13 +207,13 @@ fn run_pipeline_with_handles(
         match crop_window(&item.detection, image_width, image_height, crop_config) {
             Ok(window) => {
                 item.crop = Some(crop_region(window, image_width, image_height));
-                crop_inputs.push(extract_crop(&decoded, window));
+                crop_inputs.push(extract_crop(decoded, window));
                 crop_indices.push(index);
             }
             Err(error) => {
                 item.failure = Some(crop_failure(
                     error,
-                    detector_handle.model_id(),
+                    detector_id,
                     classifier_handle.model_id(),
                     image_width,
                     image_height,
@@ -196,7 +223,7 @@ fn run_pipeline_with_handles(
     }
 
     if !crop_inputs.is_empty() {
-        match classify::classify_batch(
+        match classify::classify_crop_batch(
             classifier_handle,
             &crop_inputs,
             classify_opts,
@@ -220,14 +247,7 @@ fn run_pipeline_with_handles(
         }
     }
 
-    Ok(PipelineResult {
-        pipeline_id,
-        detections,
-        image_width: detect_result.image_width,
-        image_height: detect_result.image_height,
-        processing_time_ms: start.elapsed().as_secs_f32() * 1000.0,
-        stage_provenance: provenance,
-    })
+    detections
 }
 
 fn stage_provenance(handle: &ModelHandle) -> PipelineStageProvenance {
@@ -426,6 +446,105 @@ mod tests {
     fn adhoc_compat_defers_unknown_ids_to_load_path() {
         let available = vec![info("speciesnet-crop", ModelType::Classifier)];
         validate_adhoc_model_types(&available, "missing", "speciesnet-crop").unwrap();
+    }
+
+    /// Detector crops are already free of the frame's camera banner; the
+    /// classifier's `banner_crop` must not shave rows off them a second time.
+    /// The classifier echoes its 2x4 input through softmax, so the top label
+    /// names the brightest surviving input value: `l0` is the crop's top-left
+    /// red pixel, which a banner crop on the crop would remove.
+    #[test]
+    #[serial_test::serial]
+    fn pipeline_crop_classification_keeps_crop_top_rows() {
+        use crate::{BBox, Detection, Device, EngineConfig};
+
+        if std::env::var_os("ORT_LIB_LOCATION").is_none()
+            && std::env::var_os("ORT_DYLIB_PATH").is_none()
+            && std::env::var_os("ORT_CAPI").is_none()
+        {
+            eprintln!("SKIP: ORT runtime env not configured; run through ./scripts/test.sh");
+            return;
+        }
+
+        let dir = tempfile::tempdir().expect("tempdir");
+        std::fs::copy(
+            PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/echo_flatten_nchw.onnx"),
+            dir.path().join("model.onnx"),
+        )
+        .expect("copy echo fixture");
+        let labels: Vec<String> = (0..24).map(|index| format!("l{index}")).collect();
+        std::fs::write(dir.path().join("labels.txt"), labels.join("\n")).expect("labels");
+        std::fs::write(
+            dir.path().join("manifest.toml"),
+            r#"
+[model]
+id = "echo-banner-classifier"
+format = "onnx"
+file = "model.onnx"
+
+[preprocessing]
+method = "resize"
+input_size = [2, 4]
+layout = "nchw"
+normalization = "unit"
+interpolation = "nearest"
+banner_crop = { top = 0.3, bottom = 0.0 }
+
+[inference]
+strategy = "single"
+
+[postprocessing]
+method = "softmax"
+
+[labels]
+file = "labels.txt"
+format = "one_per_line"
+"#,
+        )
+        .expect("manifest");
+
+        let engine = Engine::new(EngineConfig::new(Device::Cpu, dir.path().to_path_buf()))
+            .expect("create CPU engine");
+        let classifier = engine
+            .load_model(dir.path().join("manifest.toml"))
+            .expect("load echo classifier");
+
+        // 2x8 frame; the detection covers rows 2..6. The crop's top row holds
+        // the brightest value, its third row a dimmer one.
+        let mut frame = image::RgbImage::new(2, 8);
+        frame.put_pixel(0, 2, image::Rgb([250, 0, 0]));
+        frame.put_pixel(0, 4, image::Rgb([100, 0, 0]));
+        let detection = Detection::new(
+            BBox {
+                x_min: 0.0,
+                y_min: 0.25,
+                x_max: 1.0,
+                y_max: 0.75,
+            },
+            "animal".to_string(),
+            0,
+            0.9,
+        );
+
+        let items = classify_detection_crops(
+            "detector",
+            &classifier,
+            &frame,
+            vec![PipelineDetection::new(detection, None)],
+            &ClassifyOpts::default(),
+        );
+
+        assert_eq!(items.len(), 1);
+        assert!(items[0].failure.is_none(), "{:?}", items[0].failure);
+        let label = &items[0]
+            .classification
+            .as_ref()
+            .expect("crop classified")
+            .label;
+        assert_eq!(
+            label, "l0",
+            "the crop's top row reached the classifier only if banner_crop was skipped"
+        );
     }
 }
 

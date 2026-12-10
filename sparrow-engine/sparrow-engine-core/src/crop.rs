@@ -42,7 +42,52 @@ pub fn crop_window(
         CropWindow::TruncateExtent => {
             truncate_extent_window(detection, image_width, image_height, config.expand_pixels)
         }
+        CropWindow::SquareExpand => square_expand_window(&detection.bbox, image_width, image_height),
     }
+}
+
+/// DeepFaune `get_crop`: origin and size rounded half-to-even from the
+/// normalized box, the shorter side grown by `int(diff / 2)` on each end, then
+/// each edge clipped to the image.
+fn square_expand_window(
+    bbox: &BBox,
+    image_width: u32,
+    image_height: u32,
+) -> Result<CropWindowPixels, CropError> {
+    let w = f64::from(image_width);
+    let h = f64::from(image_height);
+    let (x0, y0) = (f64::from(bbox.x_min), f64::from(bbox.y_min));
+    let (x1, y1) = (f64::from(bbox.x_max), f64::from(bbox.y_max));
+    let mut xmin = (x0 * w).round_ties_even() as i64;
+    let mut xmax = ((x1 - x0) * w).round_ties_even() as i64 + xmin;
+    let mut ymin = (y0 * h).round_ties_even() as i64;
+    let mut ymax = ((y1 - y0) * h).round_ties_even() as i64 + ymin;
+    let xsize = xmax - xmin;
+    let ysize = ymax - ymin;
+    if xsize > ysize {
+        let grow = (xsize - ysize) / 2;
+        ymin -= grow;
+        ymax += grow;
+    } else if ysize > xsize {
+        let grow = (ysize - xsize) / 2;
+        xmin -= grow;
+        xmax += grow;
+    }
+    let (iw, ih) = (i64::from(image_width), i64::from(image_height));
+    let xmin = xmin.clamp(0, iw);
+    let xmax = xmax.clamp(0, iw);
+    let ymin = ymin.clamp(0, ih);
+    let ymax = ymax.clamp(0, ih);
+    if xmax <= xmin || ymax <= ymin {
+        return Err(CropError::Degenerate);
+    }
+    Ok(CropWindowPixels {
+        x: xmin as u32,
+        y: ymin as u32,
+        width: (xmax - xmin) as u32,
+        height: (ymax - ymin) as u32,
+        coordinate_source: CropCoordinateSource::NormalizedBBox,
+    })
 }
 
 pub fn crop_region(

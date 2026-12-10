@@ -607,6 +607,7 @@ impl TiledModel {
         let stats = match normalization {
             Normalization::Unit => NormalizeStats::UNIT,
             Normalization::Imagenet => NormalizeStats::IMAGENET,
+            Normalization::MeanStd { mean, std } => NormalizeStats { mean, std },
             Normalization::None => {
                 // The sparrow-engine-cpu MVP doesn't use Normalization::None for tiled
                 // models either; reject up-front rather than emitting silently
@@ -1277,6 +1278,7 @@ mod tests {
             id: "tiled-test".into(),
             interpolation: None,
             resize_crop: None,
+            banner_crop: None,
             crop: None,
             format: "onnx".into(),
             model_file: "test.onnx".into(),

@@ -123,7 +123,7 @@ pub enum Layout {
 }
 
 /// Normalization applied to pixel values after resize.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq)]
 pub enum Normalization {
     /// Scale to [0, 1] (divide by 255).
     Unit,
@@ -131,6 +131,51 @@ pub enum Normalization {
     Imagenet,
     /// No normalization (raw 0–255).
     None,
+    /// Per-channel RGB statistics on `x / 255`: `(x / 255 - mean[c]) / std[c]`
+    /// (torchvision `Normalize(mean, std)` after `ToTensor`). Manifest:
+    /// `normalization = "mean_std"` with `mean = [r, g, b]`, `std = [r, g, b]`.
+    MeanStd { mean: [f32; 3], std: [f32; 3] },
+}
+
+// Manifest validation rejects non-finite `mean` / `std`, so equality is reflexive.
+impl Eq for Normalization {}
+
+impl Normalization {
+    /// Per-channel `(mean, std)` applied to `x / 255`; `None` for raw passthrough.
+    pub fn channel_stats(&self) -> Option<([f32; 3], [f32; 3])> {
+        match self {
+            Self::Unit => Some(([0.0; 3], [1.0; 3])),
+            Self::Imagenet => Some(([0.485, 0.456, 0.406], [0.229, 0.224, 0.225])),
+            Self::None => None,
+            Self::MeanStd { mean, std } => Some((*mean, *std)),
+        }
+    }
+}
+
+/// Camera-banner row crop applied to the whole input image before resize.
+///
+/// Matches the upstream `_crop_banner(image, top, bottom)`: with `h` rows,
+/// `t = round(h * top)` and `b = round(h * bottom)` using round-half-to-even
+/// (Python `round`); when `t + b >= h` the image is left unchanged, otherwise
+/// rows `[t, h - b)` are kept. Manifest: `banner_crop = { top, bottom }`.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct BannerCrop {
+    pub top: f64,
+    pub bottom: f64,
+}
+
+impl BannerCrop {
+    /// Rows `[start, end)` kept from an image `height` rows tall.
+    pub fn kept_rows(&self, height: u32) -> (u32, u32) {
+        let h = f64::from(height);
+        let t = (h * self.top).round_ties_even() as u32;
+        let b = (h * self.bottom).round_ties_even() as u32;
+        if t.saturating_add(b) >= height {
+            (0, height)
+        } else {
+            (t, height - b)
+        }
+    }
 }
 
 /// Channel order expected by the model on the input tensor.
@@ -574,6 +619,10 @@ pub enum CropWindow {
     /// DeepForest/rasterio behavior: truncate the source-pixel origin and
     /// truncate `max(1, extent)`.
     TruncateExtent,
+    /// DeepFaune `get_crop` behavior: round origin and size (half-to-even),
+    /// grow the shorter side by `int(diff / 2)` on each end, then clip each
+    /// edge to the image (clip, not shift).
+    SquareExpand,
 }
 
 impl CropWindow {
@@ -581,6 +630,7 @@ impl CropWindow {
         match self {
             Self::RoundClamp => "round_clamp",
             Self::TruncateExtent => "truncate_extent",
+            Self::SquareExpand => "square_expand",
         }
     }
 }
@@ -636,6 +686,10 @@ pub struct ModelManifest {
     /// Image-only: resize+center-crop parameters. `Some` only when
     /// `preprocess_method == ResizeCrop`; `None` for all other methods.
     pub resize_crop: Option<ResizeCropConfig>,
+
+    /// Image classifier/encoder only: banner row crop applied to the whole
+    /// image before resize. `None` leaves the image untouched.
+    pub banner_crop: Option<BannerCrop>,
 
     /// Optional classifier-owned crop contract. `None` preserves the legacy
     /// `round_clamp`, zero-expansion, one-crop-per-call pipeline behavior.
@@ -986,8 +1040,23 @@ struct RawModel {
 }
 
 #[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct RawBannerCrop {
+    top: f64,
+    bottom: f64,
+}
+
+#[derive(Deserialize)]
 struct RawPreprocessing {
     method: String,
+    /// Per-channel mean/std on `x / 255`, required by `normalization = "mean_std"`.
+    #[serde(default)]
+    mean: Option<[f32; 3]>,
+    #[serde(default)]
+    std: Option<[f32; 3]>,
+    /// Banner row crop fractions applied before resize.
+    #[serde(default)]
+    banner_crop: Option<RawBannerCrop>,
     // Image-specific fields (required for vision, absent for audio).
     input_size: Option<[u32; 2]>,
     layout: Option<String>,
@@ -1646,12 +1715,36 @@ pub fn load_manifest(path: &Path) -> Result<ModelManifest> {
             "unit" => Normalization::Unit,
             "imagenet" => Normalization::Imagenet,
             "none" => Normalization::None,
+            "mean_std" => {
+                let (Some(mean), Some(std)) = (raw.preprocessing.mean, raw.preprocessing.std)
+                else {
+                    return Err(SparrowEngineError::InvalidManifest(
+                        "normalization = 'mean_std' requires 'mean' and 'std' (3 values each)"
+                            .to_string(),
+                    ));
+                };
+                if !mean.iter().all(|v| v.is_finite())
+                    || !std.iter().all(|v| v.is_finite() && *v > 0.0)
+                {
+                    return Err(SparrowEngineError::InvalidManifest(format!(
+                        "mean_std normalization needs finite 'mean' and finite positive 'std', got mean {mean:?}, std {std:?}"
+                    )));
+                }
+                Normalization::MeanStd { mean, std }
+            }
             other => {
                 return Err(SparrowEngineError::InvalidManifest(format!(
                     "Unknown normalization: '{other}'"
                 )))
             }
         };
+        if !matches!(normalization, Normalization::MeanStd { .. })
+            && (raw.preprocessing.mean.is_some() || raw.preprocessing.std.is_some())
+        {
+            return Err(SparrowEngineError::InvalidManifest(format!(
+                "'mean' / 'std' are only valid with normalization = 'mean_std', got '{norm_str}'"
+            )));
+        }
 
         // Validate input_size > 0.
         if input_size[0] == 0 || input_size[1] == 0 {
@@ -2512,12 +2605,18 @@ pub fn load_manifest(path: &Path) -> Result<ModelManifest> {
             let window = match raw_crop.window.as_deref() {
                 None | Some("round_clamp") => CropWindow::RoundClamp,
                 Some("truncate_extent") => CropWindow::TruncateExtent,
+                Some("square_expand") => CropWindow::SquareExpand,
                 Some(other) => {
                     return Err(SparrowEngineError::InvalidManifest(format!(
-                        "Unknown crop window: '{other}' (expected 'round_clamp' or 'truncate_extent')"
+                        "Unknown crop window: '{other}' (expected 'round_clamp', 'truncate_extent' or 'square_expand')"
                     )));
                 }
             };
+            if window == CropWindow::SquareExpand && raw_crop.expand_pixels.unwrap_or(0) != 0 {
+                return Err(SparrowEngineError::InvalidManifest(
+                    "[crop] window = 'square_expand' does not take expand_pixels".to_string(),
+                ));
+            }
             let batch_size = raw_crop.batch_size.unwrap_or(1);
             if batch_size == 0 || batch_size > MAX_CROP_BATCH_SIZE {
                 return Err(SparrowEngineError::InvalidManifest(format!(
@@ -2541,6 +2640,36 @@ pub fn load_manifest(path: &Path) -> Result<ModelManifest> {
             raw.model.id
         )));
     }
+
+    if is_audio
+        && (raw.preprocessing.mean.is_some()
+            || raw.preprocessing.std.is_some()
+            || raw.preprocessing.banner_crop.is_some())
+    {
+        return Err(SparrowEngineError::InvalidManifest(
+            "'mean', 'std' and 'banner_crop' are only valid for image models".to_string(),
+        ));
+    }
+    let banner_crop = match raw.preprocessing.banner_crop.as_ref() {
+        None => None,
+        Some(raw_banner) => {
+            let model_type =
+                crate::model_type::derive_model_type(&preprocess_method, &postprocess_method, subtype);
+            if !matches!(model_type, ModelType::Classifier | ModelType::ImageEncoder) {
+                return Err(SparrowEngineError::InvalidManifest(format!(
+                    "banner_crop is only valid on image classifiers and encoders; model '{}' is {model_type:?}",
+                    raw.model.id
+                )));
+            }
+            let (top, bottom) = (raw_banner.top, raw_banner.bottom);
+            if !(0.0..1.0).contains(&top) || !(0.0..1.0).contains(&bottom) {
+                return Err(SparrowEngineError::InvalidManifest(format!(
+                    "banner_crop top / bottom must be fractions in [0, 1), got top {top}, bottom {bottom}"
+                )));
+            }
+            Some(BannerCrop { top, bottom })
+        }
+    };
 
     // Resolve resize_crop parameters when the method is `resize_crop`.
     let resize_crop = if preprocess_method == PreprocessMethod::ResizeCrop {
@@ -2585,6 +2714,7 @@ pub fn load_manifest(path: &Path) -> Result<ModelManifest> {
         channel_order,
         interpolation,
         resize_crop,
+        banner_crop,
         crop,
         precision,
         inference_strategy,

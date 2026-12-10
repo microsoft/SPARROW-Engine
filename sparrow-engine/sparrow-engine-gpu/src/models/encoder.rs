@@ -235,6 +235,7 @@ impl EncoderModel {
         let stats = match self.manifest.normalization.unwrap_or(Normalization::Unit) {
             Normalization::Unit => NormalizeStats::UNIT,
             Normalization::Imagenet => NormalizeStats::IMAGENET,
+            Normalization::MeanStd { mean, std } => NormalizeStats { mean, std },
             Normalization::None => {
                 return Err(SparrowEngineError::InvalidManifest(format!(
                     "EncoderModel::embed: manifest '{}' specifies normalization = 'none'",
@@ -521,6 +522,15 @@ pub(crate) struct PreprocessedImage {
     original_h: u32,
 }
 
+impl PreprocessedImage {
+    /// Replace the reported source size, e.g. with the frame size before a
+    /// manifest banner crop removed rows.
+    pub(crate) fn set_original_size(&mut self, width: u32, height: u32) {
+        self.original_w = width;
+        self.original_h = height;
+    }
+}
+
 fn read_image_file(path: &Path) -> Result<Vec<u8>> {
     match std::fs::read(path) {
         Ok(bytes) => Ok(bytes),
@@ -759,6 +769,7 @@ mod batch_output_tests {
             channel_order: None,
             interpolation: None,
             resize_crop: None,
+            banner_crop: None,
             crop: None,
             precision: Precision::Fp32,
             model_file_fp16: None,

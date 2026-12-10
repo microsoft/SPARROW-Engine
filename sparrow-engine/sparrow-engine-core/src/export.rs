@@ -80,6 +80,68 @@ pub fn to_megadet(
     Ok(())
 }
 
+/// One video for [`to_megadet_video`]: the source file, its frame rate and the
+/// result of every sampled frame keyed by its original 0-based frame index.
+pub struct MegadetVideo<'a> {
+    pub path: &'a Path,
+    pub frame_rate: f64,
+    pub frames: &'a [(u64, DetectResult)],
+}
+
+/// Export video detections as MegaDetector v1.5 JSON (the video form Timelapse reads).
+///
+/// Each video is one `images` entry with `frame_rate`, `frames_processed` (every
+/// sampled frame, including frames without detections) and detections carrying
+/// `frame_number`. Categories and bboxes use the same convention as [`to_megadet`].
+pub fn to_megadet_video(
+    videos: &[MegadetVideo<'_>],
+    model_id: &str,
+    writer: &mut impl Write,
+) -> Result<()> {
+    let mut images = Vec::new();
+    for video in videos {
+        let mut frames: Vec<&(u64, DetectResult)> = video.frames.iter().collect();
+        frames.sort_by_key(|(index, _)| *index);
+        let mut detections = Vec::new();
+        let mut max_conf = 0.0f32;
+        for (index, result) in &frames {
+            for d in &result.detections {
+                max_conf = max_conf.max(d.confidence);
+                detections.push(serde_json::json!({
+                    "category": megadet_category(&d.label),
+                    "conf": d.confidence,
+                    "bbox": bbox_to_xywh(&d.bbox),
+                    "frame_number": index,
+                }));
+            }
+        }
+        let processed: Vec<u64> = frames.iter().map(|(index, _)| *index).collect();
+        images.push(serde_json::json!({
+            "file": video.path.display().to_string(),
+            "frame_rate": video.frame_rate,
+            "frames_processed": processed,
+            "max_detection_conf": max_conf,
+            "detections": detections,
+        }));
+    }
+
+    let output = serde_json::json!({
+        "info": {
+            "detector": model_id,
+            "format_version": "1.5",
+        },
+        "detection_categories": {
+            "1": "animal",
+            "2": "person",
+            "3": "vehicle",
+        },
+        "images": images,
+    });
+
+    serde_json::to_writer_pretty(writer, &output)?;
+    Ok(())
+}
+
 fn megadet_category(label: &str) -> &str {
     match label.to_lowercase().as_str() {
         "animal" => "1",

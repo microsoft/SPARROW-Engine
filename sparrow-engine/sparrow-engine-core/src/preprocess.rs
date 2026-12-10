@@ -17,7 +17,7 @@
 
 use image::{ImageReader, RgbImage};
 
-use sparrow_engine_types::manifest::{Interpolation, ResizeCropConfig, ResizeMode};
+use sparrow_engine_types::manifest::{BannerCrop, Interpolation, ResizeCropConfig, ResizeMode};
 use sparrow_engine_types::{ImageInput, PixelFormat, Result, SparrowEngineError};
 
 // ---------------------------------------------------------------------------
@@ -64,6 +64,53 @@ pub fn decode_to_rgb(input: &ImageInput) -> Result<RgbImage> {
             format,
         } => decode_raw(data, *width, *height, *stride, *format),
     }
+}
+
+/// Output of [`apply_banner_crop`].
+#[derive(Debug)]
+pub struct BannerCropped<'a> {
+    /// The image to preprocess: the input itself, or its banner-free rows.
+    pub image: std::borrow::Cow<'a, ImageInput>,
+    /// `(width, height)` of the frame before the banner crop, when one ran.
+    /// Results report this size, not the cropped one, so callers do not
+    /// decode the input a second time to learn it.
+    pub original_size: Option<(u32, u32)>,
+}
+
+/// Apply a manifest banner row crop to the whole image before resize.
+///
+/// `None` borrows the input untouched (no decode). `Some` decodes to RGB,
+/// keeps rows [`BannerCrop::kept_rows`], and returns an owned RGB raw image
+/// plus the pre-crop frame size.
+pub fn apply_banner_crop<'a>(
+    input: &'a ImageInput,
+    banner: Option<&BannerCrop>,
+) -> Result<BannerCropped<'a>> {
+    let Some(banner) = banner else {
+        return Ok(BannerCropped {
+            image: std::borrow::Cow::Borrowed(input),
+            original_size: None,
+        });
+    };
+    let rgb = decode_to_rgb(input)?;
+    let (width, height) = rgb.dimensions();
+    let (start, end) = banner.kept_rows(height);
+    let row_bytes = width as usize * 3;
+    let data = if start == 0 && end == height {
+        rgb.into_raw()
+    } else {
+        rgb.as_raw()[start as usize * row_bytes..end as usize * row_bytes].to_vec()
+    };
+    Ok(BannerCropped {
+        image: std::borrow::Cow::Owned(ImageInput::Raw {
+            data,
+            width,
+            height: end - start,
+            stride: width * 3,
+            format: sparrow_engine_types::PixelFormat::Rgb,
+        }),
+        original_size: Some((width, height)),
+    })
 }
 
 // ---------------------------------------------------------------------------
