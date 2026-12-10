@@ -45,4 +45,4 @@ pub use sparrow_engine_types::*;
 // Engine-side re-exports (Engine + ModelHandle wrap ORT sessions and stay
 // in sparrow-engine-cpu).
 pub use audio_ensemble::{AudioEnsembleHandle, AudioModelHandle};
-pub use engine::{Engine, ModelHandle};
+pub use engine::{set_ort_environment, Engine, ModelHandle};
