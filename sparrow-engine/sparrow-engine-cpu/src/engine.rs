@@ -227,7 +227,13 @@ impl Engine {
     fn create_session_builder(
         config: &EngineConfig,
     ) -> Result<ort::session::builder::SessionBuilder> {
-        let builder = Session::builder().map_err(ort_err)?;
+        let builder = Session::builder(ort_env()?).map_err(ort_err)?;
+        // With api-22+ ort defaults the device policy to max efficiency, which on
+        // Apple Silicon routes the model to CoreML instead of the CPU EP. Pin it
+        // so this flavor stays on the CPU.
+        let builder = builder
+            .with_auto_device(ort::session::builder::AutoDevicePolicy::PreferCPU)
+            .map_err(ort_err)?;
 
         // Enable all graph optimizations (constant folding, node fusions, layout).
         // ORT default is already All, but set explicitly for clarity and to match
@@ -1557,6 +1563,34 @@ fn format_shape(dims: &[i64]) -> String {
 // of the Phase 3.8 Phase A crate split (C2 closure). Imported at top via
 // `use sparrow_engine_types::derive_model_type;`.
 
+// ort rc.15: sessions need an explicit Environment, and ONNX Runtime
+// allows only one per process. Hosts that already created one (e.g. an app
+// that also runs its own ort models) hand it over via `set_ort_environment`
+// before `Engine::new`; otherwise the engine creates it on first use.
+static ORT_ENV: std::sync::OnceLock<ort::environment::Environment> = std::sync::OnceLock::new();
+
+/// Share the host's ONNX Runtime environment with the engine. Call before `Engine::new`.
+/// Returns the environment back if one was already set.
+pub fn set_ort_environment(
+    env: ort::environment::Environment,
+) -> std::result::Result<(), ort::environment::Environment> {
+    ORT_ENV.set(env)
+}
+
+pub(crate) fn ort_env() -> Result<&'static ort::environment::Environment> {
+    if let Some(env) = ORT_ENV.get() {
+        return Ok(env);
+    }
+    // Serialise first-use creation so two threads never build two environments.
+    static INIT: std::sync::Mutex<()> = std::sync::Mutex::new(());
+    let _guard = INIT.lock().unwrap_or_else(|e| e.into_inner());
+    if let Some(env) = ORT_ENV.get() {
+        return Ok(env);
+    }
+    let env = ort::init().with_name("sparrow-engine").build().map_err(ort_err)?;
+    Ok(ORT_ENV.get_or_init(|| env))
+}
+
 /// Convert an `ort::Error` (with or without recovery payload) to `SparrowEngineError::Ort`.
 pub(crate) fn ort_err<R: std::fmt::Display>(e: R) -> SparrowEngineError {
     SparrowEngineError::Ort(e.to_string())
@@ -2041,7 +2075,7 @@ mod tests {
     /// Create a dummy ORT session from the minimal identity ONNX fixture.
     /// Requires /tmp/bongo_test_identity.onnx (76 bytes, created by test setup).
     fn dummy_session() -> Arc<Mutex<Session>> {
-        let session = Session::builder()
+        let session = Session::builder(ort_env().unwrap())
             .unwrap()
             .commit_from_file("/tmp/bongo_test_identity.onnx")
             .unwrap();
